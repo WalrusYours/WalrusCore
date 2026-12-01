@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/timurcravtov/walrus/internal/schema"
+	"github.com/timurcravtov/walrus/internal/store/neo4j"
 )
 
 const devAdminKey = "key"
@@ -71,4 +72,13 @@ func resolveTrainInterval(getenv func(string) string) (time.Duration, error) {
 		return 0, fmt.Errorf("WALRUS_TRAIN_INTERVAL is %q; use %s or more, or leave it unset to train only on request", raw, minTrainInterval)
 	}
 	return d.Std(), nil
+}
+
+// resolveNeo4j reads where the data is kept. An empty URI means in memory.
+func resolveNeo4j(getenv func(string) string) neo4j.Config {
+	user := getenv("NEO4J_USER")
+	if user == "" {
+		user = "neo4j"
+	}
+	return neo4j.Config{URI: getenv("NEO4J_URI"), User: user, Password: getenv("NEO4J_PASSWORD"), Namespace: getenv("WALRUS_NAMESPACE")}
 }

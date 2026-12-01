@@ -17,9 +17,8 @@
 # The dashboard is an operator tool and should only be reachable on a trusted network. Set
 # WALRUS_BIND=0.0.0.0 to let app servers on other hosts reach the engine directly.
 #
-# NOTE: the engine does not read Neo4j yet. It starts and keeps what it is sent in memory (the Neo4j
-# store is not built). The wiring below is what that store will use, and the engine already waits for
-# the database to be healthy.
+# Everything the engine is sent is kept in Neo4j, in the neo4j-data volume: back that up. Run one engine
+# per database (or give each its own WALRUS_NAMESPACE).
 name: walrus
 
 services:
