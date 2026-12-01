@@ -3,6 +3,7 @@ package rank
 import (
 	"slices"
 
+	"github.com/timurcravtov/walrus/internal/domain"
 	"github.com/timurcravtov/walrus/internal/schema"
 )
 
@@ -47,9 +48,6 @@ func (rk *ranking) applyRules(ranked []scoredCand) []scoredCand {
 		if len(r.For) > 0 && !slices.Contains(r.For, rk.typ) {
 			continue
 		}
-		if r.When != "" && !rk.holds(r.When) {
-			continue
-		}
 		fn, ok := rules[ruleKind(r)]
 		if !ok {
 			rk.ranker.warnOnce("rule", ruleKind(r))
@@ -60,6 +58,19 @@ func (rk *ranking) applyRules(ranked []scoredCand) []scoredCand {
 	return ranked
 }
 
+// appliesTo is whether a rule's `when` holds for each ranked item.
+func (rk *ranking) appliesTo(r schema.Rule, ranked []scoredCand) func(scoredCand) bool {
+	if r.When == "" {
+		return func(scoredCand) bool { return true }
+	}
+	ev := rk.newItemEval()
+	holds := make(map[domain.EntityID]bool, len(ranked))
+	for _, c := range ranked {
+		holds[c.item.Item] = ev.test(r.When, rk.index[c.item.Item]) == yes
+	}
+	return func(c scoredCand) bool { return holds[c.item.Item] }
+}
+
 // capPerQuota keeps any `per` consecutive items from holding more than `max` with the same value of
 // the attribute (one song per artist in every ten, say). An item that would break the cap waits for
 // the next position where it fits; if nothing fits, the best remaining item goes.
@@ -68,9 +79,10 @@ func capPerQuota(rk *ranking, r schema.Rule, ranked []scoredCand) []scoredCand {
 	if limit <= 0 || per <= 1 {
 		return ranked
 	}
+	applies := rk.appliesTo(r, ranked)
 	value := func(c scoredCand) (string, bool) {
 		v := rk.items[rk.index[c.item.Item]].Attrs[attr]
-		return v.String(), !v.IsNull()
+		return v.String(), !v.IsNull() && applies(c)
 	}
 
 	out := make([]scoredCand, 0, len(ranked))

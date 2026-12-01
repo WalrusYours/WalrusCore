@@ -23,8 +23,8 @@ const (
 	gapSample      = 200
 )
 
-// snapshot is everything about a request that weights cannot change. Once built it is only read,
-// so concurrent requests share it safely.
+// snapshot is everything about a request, for one entity type it returns, that weights cannot change.
+// Once built it is only read, so concurrent requests share it safely.
 type snapshot struct {
 	ranker      *Ranker
 	c           *schema.Compiled
@@ -33,100 +33,199 @@ type snapshot struct {
 	spec        schema.RecommenderSpec
 	typ         string // the entity type ranked
 	user        domain.UserID
+	viewers     []viewer // everyone the list must be fit to show
+	personal    bool     // false: the user's own history must not shape the list
 	now         time.Time
-	env         expr.Env // what constraint and rule conditions read
+	env         expr.Env          // what constraint and rule conditions read
+	filter      *schema.Condition // the request's own filter
 
 	items        []domain.Entity
 	index        map[domain.EntityID]int // item id to position in items
 	interactions []domain.Interaction
+	mine         map[domain.EntityID][]domain.Interaction // the user's events on items of this type
+
+	graphs  map[string]*graph // per relation
+	reached map[any]people
+	visible []bool // per item: may the viewers see it
+	allowed []bool // per item: may it be in the list
 
 	seed   []int // positions in items
 	inSeed map[int]bool
+	refs   []ref         // what item similarity compares with: the seed, then dislikes, then other types
+	taste  []tasteAction // the user's own events, when the list may be personal
 
 	terms      []term                    // the type's item similarity terms
+	crossTerms map[string][]term         // per other entity type, the terms that compare it with this one
 	scales     map[string][2]float64     // smallest and largest value of each numeric attribute
 	prepared   map[string]any            // per signal id, what its type works out in advance
 	models     map[string]*factors.Model // per embedding signal id, its trained model, when there is one
 	pairings   map[string]*pairing       // per co_occurrence signal id
-	users      *userData                 // interaction profiles, when the recommender compares people
-	candidates []int                     // positions in items, after the hard constraints
-	sims       map[int][][]float64       // candidate -> seed position -> term position; NaN: no value
+	users      map[string]*userData      // interaction profiles, when the recommender compares people
+	universe   map[itemKey]int           // items of other types in those profiles
+	candidates []int                     // positions in items
+	sims       map[int][][]float64       // candidate -> position in refs -> term position; NaN: no value
 	gaps       map[string]float64        // typical gap between two candidates on a numeric attribute
 }
 
-func (r *Ranker) snapshotFor(ctx context.Context, in recommend.RankInput) (*snapshot, error) {
+type itemKey struct {
+	typ string
+	id  domain.EntityID
+}
+
+// catalogue is what every snapshot of one entity type and store version shares.
+type catalogue struct {
+	items        []domain.Entity
+	index        map[domain.EntityID]int
+	interactions []domain.Interaction
+}
+
+func (r *Ranker) catalogueFor(ctx context.Context, typ string, version uint64) (*catalogue, error) {
+	if c, ok := r.cache.catalogue(typ, version); ok {
+		return c, nil
+	}
+	c := &catalogue{}
+	var err error
+	if c.items, err = r.store.ListEntities(ctx, typ); err != nil {
+		return nil, err
+	}
+	if c.interactions, err = r.store.Interactions(ctx); err != nil {
+		return nil, err
+	}
+	c.index = make(map[domain.EntityID]int, len(c.items))
+	for i, e := range c.items {
+		c.index[e.ID] = i
+	}
+	r.cache.putCatalogue(typ, version, c)
+	return c, nil
+}
+
+func (r *Ranker) snapshotFor(ctx context.Context, in recommend.RankInput, typ string) (*snapshot, error) {
 	version, err := r.store.Version(ctx)
 	if err != nil {
 		return nil, err
 	}
-	key := snapshotKey(in, version)
+	key := typ + "|" + snapshotKey(in, version)
 	if s, ok := r.cache.get(key, r.now()); ok {
 		return s, nil
 	}
-	s, err := r.build(ctx, in)
+	s, err := r.buildType(ctx, in, typ)
 	if err != nil {
 		return nil, err
 	}
 	r.builds.Add(1)
-	r.cache.put(key, s, r.now())
+	r.cache.put(key, version, s, r.now())
 	return s, nil
 }
 
-func (r *Ranker) build(ctx context.Context, in recommend.RankInput) (*snapshot, error) {
-	sch := in.Compiled.Schema
-	typ := ""
+// rankedTypes are the entity types a recommender returns.
+func rankedTypes(in recommend.RankInput) []string {
 	if len(in.Spec.For) > 0 {
-		typ = in.Spec.For[0]
-	} else if t, ok := sch.Ranked(); ok {
-		typ = t
+		return in.Spec.For
 	}
-	if typ == "" {
-		return nil, errors.New("rank: the recommender ranks no entity type")
+	if t, ok := in.Compiled.Schema.Ranked(); ok {
+		return []string{t}
 	}
+	return nil
+}
 
+// build makes the snapshot of the recommender's first type.
+func (r *Ranker) build(ctx context.Context, in recommend.RankInput) (*snapshot, error) {
+	types := rankedTypes(in)
+	if len(types) == 0 {
+		return nil, errNoType
+	}
+	return r.buildType(ctx, in, types[0])
+}
+
+var errNoType = errors.New("rank: the recommender ranks no entity type")
+
+func (r *Ranker) buildType(ctx context.Context, in recommend.RankInput, typ string) (*snapshot, error) {
 	s := &snapshot{
-		ranker: r, c: in.Compiled, sch: sch, recommender: in.Recommender, spec: in.Spec, typ: typ,
-		user: in.User, now: r.now().UTC(), prepared: map[string]any{}, pairings: map[string]*pairing{},
+		ranker: r, c: in.Compiled, sch: in.Compiled.Schema, recommender: in.Recommender, spec: in.Spec, typ: typ,
+		user: in.User, personal: !in.NoProfile, filter: in.Filter, now: r.now().UTC(),
+		prepared: map[string]any{}, pairings: map[string]*pairing{}, graphs: map[string]*graph{}, reached: map[any]people{},
+		users: map[string]*userData{}, universe: map[itemKey]int{},
 	}
-	var err error
-	if s.items, err = r.store.ListEntities(ctx, typ); err != nil {
+	version, err := r.store.Version(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if s.interactions, err = r.store.Interactions(ctx); err != nil {
+	cat, err := r.catalogueFor(ctx, typ, version)
+	if err != nil {
 		return nil, err
 	}
-	s.index = make(map[domain.EntityID]int, len(s.items))
-	for i, e := range s.items {
-		s.index[e.ID] = i
-	}
+	s.items, s.index, s.interactions = cat.items, cat.index, cat.interactions
+
 	s.env = make(expr.Env, len(in.Env)+8)
 	maps.Copy(s.env, in.Env)
-	if err := s.readUser(ctx); err != nil {
+	s.env["$now"] = domain.Time(s.now)
+	if err := s.readViewers(ctx, in.Seed.Users); err != nil {
 		return nil, err
 	}
+	s.readHistory()
 
-	s.findSeed(in.Seed)
 	s.scales = s.numericScales()
 	s.terms = s.itemTerms()
+	if err := s.findSeed(ctx, in.Seed); err != nil {
+		return nil, err
+	}
 	if err := s.loadModels(ctx); err != nil {
 		return nil, err
 	}
+	s.filterItems()
 	s.prepareSignals()
 	s.generate()
-	s.applyConstraints()
-	s.sims = s.seedSims()
+	s.sims = s.refSims()
 	s.gaps = s.candidateGaps()
 	return s, nil
 }
 
-// findSeed maps the request's seed to stored items. Ids the store does not know are ignored. A user
-// seed is the items the user reacted positively to, newest first.
-func (s *snapshot) findSeed(seed recommend.Seed) {
+// readHistory collects the requesting user's events: those on items of the ranked type, for
+// constraints, and all of them as taste, when the list may be personal.
+func (s *snapshot) readHistory() {
+	s.mine = map[domain.EntityID][]domain.Interaction{}
+	if s.user == "" {
+		return
+	}
+	for _, it := range s.interactions {
+		rule, known := s.c.Interactions[it.Type]
+		if it.User != s.user || !known {
+			continue
+		}
+		if rule.Target == s.typ {
+			s.mine[it.Target] = append(s.mine[it.Target], it)
+		}
+		if !s.personal {
+			continue
+		}
+		w, err := rule.EdgeWeight(it.Value)
+		if err != nil { // the event came without its value; it still happened
+			w = rule.Weight
+		}
+		if w == 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			continue
+		}
+		s.taste = append(s.taste, tasteAction{
+			item: itemKey{rule.Target, it.Target}, typ: it.Type, weight: w, halfLife: rule.HalfLife,
+			at: it.TS, age: max(s.now.Sub(it.TS), 0),
+		})
+	}
+}
+
+// findSeed maps the request's seed to stored items. Ids the store does not know, and items the viewers
+// may not see, are ignored. A user seed is the items the user likes, newest first.
+func (s *snapshot) findSeed(ctx context.Context, seed recommend.Seed) error {
 	s.inSeed = map[int]bool{}
+	var foreign []domain.EntityID // seed items that are not of the ranked type
 	add := func(id domain.EntityID) {
-		if i, ok := s.index[id]; ok && !s.inSeed[i] {
+		i, ok := s.index[id]
+		switch {
+		case !ok:
+			foreign = append(foreign, id)
+		case !s.inSeed[i] && s.mayView(s.typ, s.items[i]):
 			s.inSeed[i] = true
 			s.seed = append(s.seed, i)
+			s.refs = append(s.refs, ref{typ: s.typ, ent: s.items[i], pos: i})
 		}
 	}
 	switch seed.Kind {
@@ -137,17 +236,15 @@ func (s *snapshot) findSeed(seed recommend.Seed) {
 			add(id)
 		}
 	case schema.SeedUser:
-		for _, it := range slices.Backward(s.interactions) {
-			if it.User == s.user && s.positive(it.Type) && len(s.seed) < maxSeedMembers {
-				add(it.Target)
-			}
+		if i, ok := s.index[domain.EntityID(s.user)]; ok && s.typ == "user" {
+			s.inSeed[i] = true // people are not suggested to themselves
 		}
+		if err := s.tasteRefs(ctx); err != nil {
+			return err
+		}
+		return nil
 	}
-}
-
-func (s *snapshot) positive(interaction string) bool {
-	spec, ok := s.sch.Interactions[interaction]
-	return ok && spec.Positive()
+	return s.foreignSeeds(ctx, foreign)
 }
 
 // numericScales finds the range of every number attribute of the ranked type, for metrics and
@@ -176,12 +273,23 @@ func (s *snapshot) scale(attr string) (lo, hi float64) {
 	return r[0], r[1]
 }
 
+func (s *snapshot) positive(interaction string) bool {
+	spec, ok := s.sch.Interactions[interaction]
+	return ok && spec.Positive()
+}
+
+// targets reports whether an interaction acts on the ranked type.
+func (s *snapshot) targets(interaction string) bool {
+	rule, ok := s.c.Interactions[interaction]
+	return ok && rule.Target == s.typ
+}
+
 // prepareSignals lets every signal type of the recommender work out what it can before weights are
 // known, so re-scoring after a knob change reads it instead of recomputing it.
 func (s *snapshot) prepareSignals() {
 	ids := slices.Clone(s.signalIDs())
 	for _, src := range s.spec.Candidates { // a source may use a signal the recommender does not score by
-		if src.Source == "factors" && src.Signal != "" && !slices.Contains(ids, src.Signal) {
+		if src.Signal != "" && !slices.Contains(ids, src.Signal) {
 			ids = append(ids, src.Signal)
 		}
 	}
@@ -196,36 +304,47 @@ func (s *snapshot) prepareSignals() {
 	}
 }
 
-// signalIDs are the recommender's signals, or every signal when it lists none.
+// signalIDs are the recommender's signals that score the ranked type, or every such signal when it
+// lists none.
 func (s *snapshot) signalIDs() []string {
-	if len(s.spec.Signals) > 0 {
-		return s.spec.Signals
+	ids := s.spec.Signals
+	if len(ids) == 0 {
+		ids = s.sch.SignalIDs()
 	}
-	return s.sch.SignalIDs()
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool {
+		of := s.sch.Signals[id].For
+		return len(of) > 0 && !slices.Contains(of, s.typ)
+	})
 }
 
-// seedSims is the value of every similarity term between each candidate and each seed item.
-func (s *snapshot) seedSims() map[int][][]float64 {
+// refSims is the value of every similarity term between each candidate and each ref.
+func (s *snapshot) refSims() map[int][][]float64 {
 	out := make(map[int][][]float64, len(s.candidates))
-	if len(s.seed) == 0 || len(s.terms) == 0 {
+	if len(s.refs) == 0 {
 		return out
 	}
 	for _, c := range s.candidates {
-		rows := make([][]float64, len(s.seed))
-		for k, seedItem := range s.seed {
-			row := make([]float64, len(s.terms))
-			for t := range s.terms {
-				v, ok := s.termValue(c, seedItem, s.terms[t])
-				if !ok {
-					v = math.NaN()
-				}
-				row[t] = v
-			}
-			rows[k] = row
+		rows := make([][]float64, len(s.refs))
+		for k := range s.refs {
+			rows[k] = s.compareRef(c, &s.refs[k])
 		}
 		out[c] = rows
 	}
 	return out
+}
+
+// compareRef is the value of each term between item i and a ref; NaN where there is none.
+func (s *snapshot) compareRef(i int, r *ref) []float64 {
+	terms := s.termsFor(r.typ)
+	row := make([]float64, len(terms))
+	for t := range terms {
+		v, ok := s.pairValue(s.items[i], r.ent, terms[t])
+		if !ok {
+			v = math.NaN()
+		}
+		row[t] = v
+	}
+	return row
 }
 
 // candidateGaps is the average difference between two candidates on each numeric attribute, from a
@@ -254,31 +373,38 @@ func (s *snapshot) candidateGaps() map[string]float64 {
 	return out
 }
 
-// name is how an item is called in explanations: its title or name attribute, else its id.
-func (s *snapshot) name(i int) string {
+// name is how an item is called in explanations: its title or name attribute, else its id. A sensitive
+// attribute is never used.
+func (s *snapshot) name(i int) string { return s.nameOf(s.typ, s.items[i]) }
+
+func (s *snapshot) nameOf(typ string, e domain.Entity) string {
 	for _, attr := range []string{"title", "name"} {
-		if v, ok := s.items[i].Attrs[attr].AsString(); ok && v != "" {
+		if v, ok := e.Attrs[attr].AsString(); ok && v != "" && !s.sch.Entities[typ].Attributes[attr].Sensitive {
 			return v
 		}
 	}
-	return string(s.items[i].ID)
+	return string(e.ID)
 }
 
-// readUser exposes the requesting user's attributes as $user.<attribute> to the schema's
-// conditions. A user the store has never seen has none, and conditions that read them do not apply.
-func (s *snapshot) readUser(ctx context.Context) error {
-	if s.user == "" {
-		return nil
+// readViewers exposes the requesting user's attributes as $user.<attribute> to the schema's
+// conditions, and lists everyone the result must be fit to show. A user the store has never seen has
+// no attributes, and conditions that read them do not apply.
+func (s *snapshot) readViewers(ctx context.Context, group []domain.UserID) error {
+	ids := slices.Clone(group)
+	if s.user != "" && !slices.Contains(ids, s.user) {
+		ids = append(ids, s.user)
 	}
-	u, err := s.ranker.store.Entity(ctx, "user", domain.EntityID(s.user))
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for name, v := range u.Attrs {
-		s.env["$user."+name] = v
+	for _, id := range ids {
+		u, err := s.ranker.store.Entity(ctx, "user", domain.EntityID(id))
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		s.viewers = append(s.viewers, viewer{id: id, attrs: u.Attrs})
+		if id == s.user {
+			for name, v := range u.Attrs {
+				s.env["$user."+name] = v
+			}
+		}
 	}
 	return nil
 }

@@ -25,7 +25,7 @@ var tierRules = []struct {
 	re   *regexp.Regexp
 	tier Tier
 }{
-	{regexp.MustCompile(`^(entities|recommendable)(\.|$)`), TierT0},
+	{regexp.MustCompile(`^(entities|relations|recommendable)(\.|$)`), TierT0},
 	{regexp.MustCompile(`^interactions\.[^.]+\.half_life$`), TierT3},
 	{regexp.MustCompile(`^interactions(\.|$)`), TierT0},
 	{regexp.MustCompile(`^similarity(\.|$)`), TierT1},

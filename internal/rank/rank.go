@@ -16,6 +16,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +38,8 @@ type Ranker struct {
 
 var (
 	_ recommend.Ranker  = (*Ranker)(nil)
+	_ recommend.Facts   = (*Ranker)(nil)
+	_ recommend.Checker = (*Ranker)(nil)
 	_ recommend.History = (*Ranker)(nil)
 )
 
@@ -43,29 +47,110 @@ func New(st store.Store) *Ranker {
 	return &Ranker{store: st, cache: newSnapshotCache(512, 2*time.Minute), now: time.Now}
 }
 
+// Rank ranks each entity type the recommender returns on its own, since types have their own attributes
+// and candidates, and then mixes them.
 func (r *Ranker) Rank(ctx context.Context, in recommend.RankInput) (recommend.RankOutput, error) {
 	if in.Compiled == nil {
 		return recommend.RankOutput{}, errors.New("rank: no schema")
 	}
-	snap, err := r.snapshotFor(ctx, in)
-	if err != nil {
-		return recommend.RankOutput{}, err
+	types := rankedTypes(in)
+	if len(types) == 0 {
+		return recommend.RankOutput{}, errNoType
 	}
-	rk := newRanking(snap, in)
-	scored := rk.applyRules(rk.score())
+	lists := make([][]domain.ScoredItem, len(types))
+	total := 0
+	for t, typ := range types {
+		snap, err := r.snapshotFor(ctx, in, typ)
+		if err != nil {
+			return recommend.RankOutput{}, err
+		}
+		rk := newRanking(snap, in)
+		for _, c := range rk.applyRules(rk.score()) {
+			lists[t] = append(lists[t], c.item)
+		}
+		total += len(lists[t])
+	}
+	return recommend.RankOutput{Items: mix(in, types, lists), Candidates: total}, nil
+}
 
-	out := recommend.RankOutput{
-		Items:      make([]domain.ScoredItem, len(scored)),
-		Reasons:    make(map[domain.EntityID]string, len(scored)),
-		Because:    make(map[domain.EntityID]map[string]string, len(scored)),
-		Types:      make(map[domain.EntityID]string, len(scored)),
-		Candidates: len(scored),
+// mix makes one list of several types: by their shares when the recommender declares them (a knob may
+// move a share), else by score, which is comparable because every signal is normalised.
+func mix(in recommend.RankInput, types []string, lists [][]domain.ScoredItem) []domain.ScoredItem {
+	if len(lists) == 1 {
+		return lists[0]
 	}
-	for i, s := range scored {
-		out.Items[i] = s.item
-		out.Reasons[s.item.Item] = s.reason
-		out.Because[s.item.Item] = s.because
-		out.Types[s.item.Item] = snap.typ
+	var out []domain.ScoredItem
+	if m := in.Spec.Mix; m == nil || m.By != "entity" {
+		for _, l := range lists {
+			out = append(out, l...)
+		}
+		sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+		return out
+	}
+	share := make([]float64, len(types))
+	for t, typ := range types {
+		share[t] = in.Spec.Mix.Shares[typ]
+		if v, ok := in.Meta["recommenders."+in.Recommender+".mix."+typ]; ok {
+			share[t] = max(v, 0)
+		}
+	}
+	next := make([]int, len(types))
+	for {
+		pick, most := -1, math.Inf(-1)
+		for t := range types {
+			if next[t] < len(lists[t]) {
+				if behind := share[t]*float64(len(out)+1) - float64(next[t]); behind > most {
+					pick, most = t, behind
+				}
+			}
+		}
+		if pick < 0 {
+			return out
+		}
+		out = append(out, lists[pick][next[pick]])
+		next[pick]++
+	}
+}
+
+// Eligible reports which items the request may still show: the viewers may see them, they are live, and
+// they pass the constraints. It is how a later page drops what changed since the first.
+func (r *Ranker) Eligible(ctx context.Context, in recommend.RankInput) (func(typ string, id domain.EntityID) bool, error) {
+	snaps := map[string]*snapshot{}
+	for _, typ := range rankedTypes(in) {
+		s, err := r.snapshotFor(ctx, in, typ)
+		if err != nil {
+			return nil, err
+		}
+		snaps[typ] = s
+	}
+	return func(typ string, id domain.EntityID) bool {
+		s, ok := snaps[typ]
+		if !ok {
+			return false
+		}
+		i, ok := s.index[id]
+		return ok && s.allowed[i]
+	}, nil
+}
+
+// UserAttrs are the requesting user's own attributes; nil for a user the store has never seen.
+func (r *Ranker) UserAttrs(ctx context.Context, user domain.UserID) (map[string]domain.Value, error) {
+	u, err := r.store.Entity(ctx, "user", domain.EntityID(user))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	return u.Attrs, err
+}
+
+// Items are stored items of the given types, by id, for what expressions say about the seed.
+func (r *Ranker) Items(ctx context.Context, types []string, ids []domain.EntityID) ([]domain.Entity, error) {
+	var out []domain.Entity
+	for _, typ := range types {
+		got, err := r.store.Entities(ctx, typ, ids)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
 	}
 	return out, nil
 }

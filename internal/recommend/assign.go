@@ -119,8 +119,7 @@ func (s *Service) assign(base *view, name string, user domain.UserID, recID stri
 				continue
 			}
 			if x.Audience != nil {
-				// $user attributes are not read yet, so they are null: an audience on them is not
-				// met and the unit is not enrolled.
+				// an audience that reads what this user does not have is not met
 				if holds, _ := evalBool(base.c, x.Audience.When, env); !holds {
 					continue
 				}

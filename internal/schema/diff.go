@@ -28,7 +28,9 @@ type DiffResult struct {
 var (
 	// Removing a recommender is breaking too: hosts call it by name.
 	breakingGroup = regexp.MustCompile(`^(entities\.[^.]+\.attributes\.[^.]+|entities\.[^.]+|interactions\.[^.]+|signals\.[^.]+|recommenders\.[^.]+)`)
-	softGroup     = regexp.MustCompile(`^(knobs\.[^.]+|presets\.[^.]+|similarity\.[^.]+)`)
+	// Who may see what must not change by accident, so changing or removing it needs confirming.
+	whoMaySee = regexp.MustCompile(`^(entities\.[^.]+\.audience|relations\.)`)
+	softGroup = regexp.MustCompile(`^(knobs\.[^.]+|presets\.[^.]+|similarity\.[^.]+)`)
 )
 
 // Diff compares two schemas. Removing an entity, attribute, interaction or signal, or
@@ -53,6 +55,7 @@ func Diff(oldS, newS *Schema) DiffResult {
 			if strings.HasSuffix(k, ".type") && (strings.HasPrefix(k, "signals.") || strings.Contains(k, ".attributes.")) {
 				breaking = true
 			}
+			breaking = breaking || whoMaySee.MatchString(k)
 		}
 	}
 	gone := map[string]bool{}
@@ -78,6 +81,7 @@ func Diff(oldS, newS *Schema) DiffResult {
 			goto next
 		}
 		changes = append(changes, "- "+k)
+		breaking = breaking || whoMaySee.MatchString(k)
 	next:
 	}
 	switch {

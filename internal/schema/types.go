@@ -28,6 +28,7 @@ type Schema struct {
 	Privacy       *Privacy                     `yaml:"privacy,omitempty"`
 	Feedback      *Feedback                    `yaml:"feedback,omitempty"`
 	Recurrence    *Recurrence                  `yaml:"recurrence,omitempty"`
+	Relations     map[string]RelationSpec      `yaml:"relations,omitempty"`
 	Recommendable StringList                   `yaml:"recommendable,omitempty"`
 }
 
@@ -35,12 +36,15 @@ type EntitySpec struct {
 	Key        string                   `yaml:"key"`
 	Parent     string                   `yaml:"parent,omitempty"`
 	Lifecycle  *Lifecycle               `yaml:"lifecycle,omitempty"`
+	Audience   *AudienceSpec            `yaml:"audience,omitempty"`
 	Attributes map[string]AttributeSpec `yaml:"attributes,omitempty"`
 }
 
-// Lifecycle names the attributes that give an item its age, its end, and whether it is live.
+// Lifecycle names the attributes that give an item its age, its start and end, and whether it is
+// live. Starts, Expires and Active are hard filters that every recommender applies.
 type Lifecycle struct {
 	Created string        `yaml:"created,omitempty"`
+	Starts  string        `yaml:"starts,omitempty"`
 	Expires string        `yaml:"expires,omitempty"`
 	Active  *ActiveStatus `yaml:"active,omitempty"`
 }
@@ -248,30 +252,4 @@ func (k KnobSpec) EffectiveRange() [2]float64 {
 		return [2]float64{lo, hi}
 	}
 	return k.Range
-}
-
-// Constraint is a hard filter; exactly one of Require or Exclude is set.
-type Constraint struct {
-	ID      string     `yaml:"id,omitempty"`
-	For     StringList `yaml:"for,omitempty"`
-	Require *Condition `yaml:"require,omitempty"`
-	Exclude *Condition `yaml:"exclude,omitempty"`
-}
-
-type Condition struct {
-	Attribute  string   `yaml:"attribute,omitempty"`
-	Equals     any      `yaml:"equals,omitempty"`
-	In         string   `yaml:"in,omitempty"`
-	Gt         string   `yaml:"gt,omitempty"`
-	Gte        string   `yaml:"gte,omitempty"`
-	Lt         string   `yaml:"lt,omitempty"`
-	Lte        string   `yaml:"lte,omitempty"`
-	WithinKm   float64  `yaml:"within_km,omitempty"` // the attribute (a geo point) is this near Of
-	Of         string   `yaml:"of,omitempty"`        // the place WithinKm is measured from
-	Interacted []string `yaml:"interacted,omitempty"`
-	Contains   string   `yaml:"contains,omitempty"`
-	CountGTE   int      `yaml:"count_gte,omitempty"`
-	Within     Duration `yaml:"within,omitempty"`
-	When       string   `yaml:"when,omitempty"`
-	InSeed     bool     `yaml:"in_seed,omitempty"`
 }

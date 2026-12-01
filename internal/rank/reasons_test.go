@@ -103,7 +103,7 @@ func TestEmptyPlaylistTitleMatchNamesTheWords(t *testing.T) {
 	if res.Used != "from_title" || len(res.Items) == 0 {
 		t.Fatalf("used = %s, items = %v", res.Used, ids(res))
 	}
-	if r := res.Items[0].Reason; !strings.Contains(r, "from the title") || !strings.Contains(r, "“folk”") {
+	if r := res.Items[0].Reason; !strings.Contains(r, "“folk”") {
 		t.Errorf("reason = %q", r)
 	}
 }

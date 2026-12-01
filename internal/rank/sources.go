@@ -16,6 +16,8 @@ var sources = map[string]sourceFn{
 	"co_occurrence":  coListedWithSeed,
 	"user_neighbors": func(s *snapshot, _ schema.CandidateSource, cap int) []int { return s.likedByNeighbours(cap) },
 	"factors":        func(s *snapshot, src schema.CandidateSource, cap int) []int { return s.factorCandidates(src, cap) },
+	"mutuals":        mutualCandidates,
+	"related":        relatedCandidates,
 	"popular":        func(s *snapshot, _ schema.CandidateSource, cap int) []int { return s.popular(cap) },
 	"fresh":          func(s *snapshot, _ schema.CandidateSource, cap int) []int { return s.fresh(cap) },
 }
@@ -34,8 +36,10 @@ func (s *snapshot) generate() {
 	}
 
 	if len(s.spec.Candidates) == 0 {
-		for i := range s.items[:min(len(s.items), maxCandidates)] {
-			add([]int{i})
+		for i := range s.items {
+			if s.allowed[i] && len(s.candidates) < maxCandidates {
+				s.candidates = append(s.candidates, i)
+			}
 		}
 		return
 	}
@@ -54,27 +58,26 @@ func (s *snapshot) generate() {
 	s.candidates = s.candidates[:min(len(s.candidates), maxCandidates)]
 }
 
-// neighbours are the items most similar to any seed item, on the schema's own term weights.
+// neighbours are the items most similar to any seed item or anything the user likes, on the schema's own term weights.
 func (s *snapshot) neighbours(cap int) []int {
-	weights, all := s.declaredWeights(), s.selectTerms(nil)
 	best := make([]float64, len(s.items))
-	vals := make([]float64, len(s.terms))
-	for i := range s.items {
-		if s.inSeed[i] {
-			continue
+	for k := range s.refs {
+		r := &s.refs[k]
+		if r.weight(nil) <= 0 {
+			continue // a dislike
 		}
-		for _, seedItem := range s.seed {
-			for t := range s.terms {
-				v, ok := s.termValue(i, seedItem, s.terms[t])
-				if !ok {
-					v = nan
-				}
-				vals[t] = v
+		terms := s.termsFor(r.typ)
+		weights, all := weightsOf(terms), make([]bool, len(terms))
+		for t := range all {
+			all[t] = true
+		}
+		for i := range s.items {
+			if !s.inSeed[i] && s.allowed[i] {
+				best[i] = max(best[i], weighted(s.compareRef(i, r), weights, all))
 			}
-			best[i] = max(best[i], weighted(vals, weights, all))
 		}
 	}
-	return topIndices(best, cap, s.inSeed)
+	return s.top(best, cap)
 }
 
 func coListedWithSeed(s *snapshot, src schema.CandidateSource, cap int) []int {
@@ -89,18 +92,18 @@ func coListedWithSeed(s *snapshot, src schema.CandidateSource, cap int) []int {
 			best[c] = max(best[c], p.value(seedItem, c))
 		}
 	}
-	return topIndices(best, cap, s.inSeed)
+	return s.top(best, cap)
 }
 
-// popular are the items with the most interactions.
+// popular are the items with the most positive interactions.
 func (s *snapshot) popular(cap int) []int {
 	counts := make([]float64, len(s.items))
 	for _, it := range s.interactions {
-		if i, ok := s.index[it.Target]; ok {
+		if i, ok := s.index[it.Target]; ok && s.targets(it.Type) && s.positive(it.Type) {
 			counts[i]++
 		}
 	}
-	return topIndices(counts, cap, s.inSeed)
+	return s.top(counts, cap)
 }
 
 // fresh are the newest items, by the entity's lifecycle.created attribute. An entity with no
@@ -113,7 +116,7 @@ func (s *snapshot) fresh(cap int) []int {
 	var when []time.Time
 	idxs := make([]int, 0, len(s.items))
 	for i, e := range s.items {
-		if t, ok := e.Attrs[attr].AsTime(); ok && !s.inSeed[i] {
+		if t, ok := e.Attrs[attr].AsTime(); ok && !s.inSeed[i] && s.allowed[i] {
 			idxs = append(idxs, i)
 			when = append(when, t)
 		}
@@ -130,11 +133,12 @@ func (s *snapshot) fresh(cap int) []int {
 	return out
 }
 
-// topIndices are the positions with the highest positive scores, at most cap of them.
-func topIndices(score []float64, cap int, skip map[int]bool) []int {
+// top are the items with the highest positive scores, at most cap of them: never a seed item, nor one
+// that may not be shown.
+func (s *snapshot) top(score []float64, cap int) []int {
 	idxs := make([]int, 0, len(score))
 	for i, v := range score {
-		if v > 0 && !skip[i] {
+		if v > 0 && !s.inSeed[i] && s.allowed[i] {
 			idxs = append(idxs, i)
 		}
 	}

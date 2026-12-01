@@ -32,6 +32,9 @@ func (rk *ranking) say(spec schema.SignalSpec, fallback string, vals map[string]
 	return ""
 }
 
+// mayName reports whether an item may be named to the viewers.
+func (s *snapshot) mayName(i int) bool { return s.visible[i] }
+
 func (s *snapshot) names(items []int) string {
 	names := make([]string, len(items))
 	for i, item := range items {
@@ -68,7 +71,7 @@ func (rk *ranking) termPhrase(cand, seedItem int, sel []bool, weights []float64)
 		if near := rk.closest(cand, seedItem, sound, 2); len(near) > 0 {
 			return "Close to " + name + " in " + list(near, 2)
 		}
-		return "Sounds like " + name
+		return "Similar to " + name
 	}
 	if bestTerm < 0 {
 		return ""
@@ -96,7 +99,7 @@ func (rk *ranking) termPhrase(cand, seedItem int, sel []bool, weights []float64)
 		return "Similar " + humanise(t.attrs[0]) + " to " + name
 	case schema.MetricCosine:
 		if len(t.attrs) == 1 {
-			return "Sounds like " + name
+			return "Similar to " + name
 		}
 		feats := make([]feature, len(t.attrs))
 		for i, attr := range t.attrs {
@@ -105,7 +108,7 @@ func (rk *ranking) termPhrase(cand, seedItem int, sel []bool, weights []float64)
 		if near := rk.closest(cand, seedItem, feats, 2); len(near) > 0 {
 			return "Close to " + name + " in " + list(near, 2)
 		}
-		return "Sounds like " + name
+		return "Similar to " + name
 	}
 	return ""
 }

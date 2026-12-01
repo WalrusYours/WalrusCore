@@ -26,6 +26,7 @@ var SignalTypes = []string{
 	"age_decay", "low_exposure", "attribute_match", "diversity_rerank", "trend",
 	"co_occurrence", "sequence", "mutual_connections", "attribute_target", "attribute_value",
 	"context_match", "provided", "formula", "satiation", "recurrence", "proximity", "embedding",
+	"related_activity", "upcoming",
 }
 
 // embeddingKeys are the parameters of an `embedding` signal. They describe how its item vectors
@@ -49,7 +50,9 @@ var signalKeys = map[string][]string{
 	"diversity_rerank":   {"on"},
 	"co_occurrence":      {"of", "group_by", "order", "window", "min_support", "measure"},
 	"sequence":           {"of", "gap"},
-	"mutual_connections": {"via"},
+	"mutual_connections": {"via", "relation"},
+	"related_activity":   {"relation", "of", "direction", "hops"},
+	"upcoming":           {"on", "half_life"},
 	"attribute_target":   {"on", "target"},
 	"attribute_value":    {"on"},
 	"proximity":          {"on", "to", "half_distance"},
@@ -166,6 +169,7 @@ func (v *validator) run() {
 		}
 	}
 	v.interactions()
+	v.relations()
 	v.context()
 	v.similarity()
 	v.signals()
@@ -229,7 +233,7 @@ func (v *validator) entities() {
 			}
 		}
 		if lc := e.Lifecycle; lc != nil {
-			for key, an := range map[string]string{"created": lc.Created, "expires": lc.Expires} {
+			for key, an := range map[string]string{"created": lc.Created, "starts": lc.Starts, "expires": lc.Expires} {
 				if an == "" {
 					continue
 				}
@@ -248,6 +252,7 @@ func (v *validator) entities() {
 				}
 			}
 		}
+		v.audience(base, name, e)
 	}
 }
 
@@ -823,93 +828,6 @@ func (v *validator) presets() {
 	}
 }
 
-func (v *validator) constraints() {
-	ids := map[string]bool{}
-	for i, c := range v.s.Constraints {
-		p := fmt.Sprintf("constraints[%d]", i)
-		if c.ID != "" {
-			v.ident(p+".id", c.ID)
-			if ids[c.ID] {
-				v.add(p+".id", "duplicate constraint id %q", c.ID)
-			}
-			ids[c.ID] = true
-		}
-		for _, e := range c.For {
-			if !slices.Contains(v.scoredBy, e) {
-				v.add(p+".for", "%q is not recommended by anything", e)
-			}
-		}
-		var cond *Condition
-		switch {
-		case c.Require != nil && c.Exclude != nil:
-			v.add(p, "use either require or exclude, not both")
-			continue
-		case c.Require != nil:
-			cond, p = c.Require, p+".require"
-		case c.Exclude != nil:
-			cond, p = c.Exclude, p+".exclude"
-		default:
-			v.add(p, "a constraint needs require or exclude")
-			continue
-		}
-		ents := v.rankedN
-		if len(c.For) > 0 {
-			ents = c.For
-		}
-		v.condition(p, cond, ents)
-	}
-}
-
-func (v *validator) condition(p string, c *Condition, ents []string) {
-	hasAttr, hasInter := c.Attribute != "", len(c.Interacted) > 0
-	if c.InSeed {
-		if hasAttr || hasInter {
-			v.add(p+".in_seed", "in_seed stands alone; put other conditions in their own constraint")
-		}
-		return
-	}
-	if hasAttr == hasInter {
-		v.add(p, "a condition needs either attribute or interacted")
-		return
-	}
-	if hasAttr {
-		if len(ents) == 1 && ents[0] == v.ranked {
-			v.rankedAttr(p+".attribute", c.Attribute)
-		} else {
-			v.attrIn(p+".attribute", ents, c.Attribute)
-		}
-		ops := 0
-		for _, set := range []bool{c.Equals != nil, c.In != "", c.Gt != "", c.Gte != "", c.Lt != "", c.Lte != "", c.Contains != "", c.WithinKm != 0} {
-			if set {
-				ops++
-			}
-		}
-		if ops != 1 {
-			v.add(p, "an attribute condition needs exactly one of equals, in, gt, gte, lt, lte, contains, within_km")
-		}
-		v.geoCondition(p, c, ents)
-	} else {
-		for _, it := range c.Interacted {
-			if _, ok := v.s.Interactions[it]; !ok {
-				v.add(p+".interacted", "%q is not a declared interaction", it)
-			}
-		}
-	}
-	if (c.CountGTE != 0 || c.Within != 0) && !hasInter {
-		v.add(p, "count_gte and within apply only to interacted conditions")
-	}
-	for field, text := range map[string]string{"in": c.In, "gt": c.Gt, "gte": c.Gte, "lt": c.Lt, "lte": c.Lte, "contains": c.Contains, "of": c.Of, "when": c.When} {
-		v.userRefs(p+"."+field, text)
-		if field != "when" {
-			v.seedRefs(p+"."+field, text, ents)
-		}
-	}
-	if s, ok := c.Equals.(string); ok {
-		v.userRefs(p+".equals", s)
-		v.seedRefs(p+".equals", s, ents)
-	}
-}
-
 // geoCondition checks within_km and of, which only make sense together on a geo attribute, and
 // that the place is itself a geo value.
 func (v *validator) geoCondition(p string, c *Condition, ents []string) {
@@ -965,20 +883,4 @@ func (v *validator) seedRefs(p, text string, ents []string) {
 			v.add(p, "$seed.%s: %q is not an attribute of %s", m[1], m[1], strings.Join(ents, ", "))
 		}
 	}
-}
-
-// usesSeed reports whether a constraint refers to $seed.<attribute>.
-func (c Constraint) usesSeed() bool {
-	cond := c.Require
-	if cond == nil {
-		cond = c.Exclude
-	}
-	if cond == nil {
-		return false
-	}
-	texts := []string{cond.In, cond.Gt, cond.Gte, cond.Lt, cond.Lte, cond.Contains, cond.Of}
-	if s, ok := cond.Equals.(string); ok {
-		texts = append(texts, s)
-	}
-	return slices.ContainsFunc(texts, func(t string) bool { return seedRefRe.MatchString(t) })
 }

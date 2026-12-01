@@ -78,13 +78,16 @@ func Entity(sch *schema.Schema, spec schema.SignalSpec) string {
 // positive interaction that targets the entity.
 func Of(sch *schema.Schema, spec schema.SignalSpec) []string {
 	var of []string
-	if raw, ok := spec.Params["of"].([]any); ok {
+	switch raw := spec.Params["of"].(type) {
+	case string:
+		of = append(of, raw)
+	case []any:
 		for _, e := range raw {
 			if s, isStr := e.(string); isStr {
 				of = append(of, s)
 			}
 		}
-	} else {
+	default:
 		entity := Entity(sch, spec)
 		ranked, _ := sch.Ranked()
 		for name, it := range sch.Interactions {

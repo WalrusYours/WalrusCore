@@ -20,10 +20,9 @@ func (r *stubRanker) Rank(_ context.Context, in recommend.RankInput) (recommend.
 	r.got = in
 	return recommend.RankOutput{
 		Items: []domain.ScoredItem{
-			{Item: "a", Score: 0.9, Signals: map[string]float64{"content": 0.6, "popularity": 0.3}},
+			{Item: "a", Reason: "because you liked x", Score: 0.9, Signals: map[string]float64{"content": 0.6, "popularity": 0.3}},
 			{Item: "b", Score: 0.5, Signals: map[string]float64{"content": 0.5}},
 		},
-		Reasons:    map[domain.EntityID]string{"a": "because you liked x"},
 		Candidates: 7,
 	}, nil
 }

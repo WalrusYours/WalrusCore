@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/timurcravtov/walrus/internal/domain"
@@ -34,7 +37,7 @@ func NewService(svc *schema.Service, r Ranker) *Service {
 	}
 	return &Service{
 		schema: svc, ranker: r, now: time.Now,
-		results: newResultCache(10_000, time.Minute), variants: newVariantCache(),
+		results: newResultCache(10_000, 15*time.Minute), variants: newVariantCache(),
 	}
 }
 
@@ -71,24 +74,31 @@ type call struct {
 	cx   map[string]domain.Value
 	env  expr.Env
 
-	asg     *Assignment
-	holdout bool
-	tune    tuning
+	asg      *Assignment
+	holdout  bool
+	optedOut bool
+	attrs    map[string]domain.Value // the user's own attributes
+	tune     tuning
 
 	limit    int
+	maxLimit int
 	exclude  map[domain.EntityID]bool
 	provided map[string]map[domain.EntityID]float64
 }
 
 // Recommend runs one request.
 func (s *Service) Recommend(ctx context.Context, req Request) (*Response, error) {
-	c, err := s.start(req)
+	if req.Cursor != "" {
+		return s.page(ctx, req)
+	}
+	c, err := s.start(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.readHistory(ctx, c); err != nil {
 		return nil, err
 	}
+	s.honourOptOut(c)
 	s.assignVariant(c)
 	if err := s.resolveTuning(ctx, c); err != nil {
 		return nil, err
@@ -107,7 +117,7 @@ func (s *Service) Recommend(ctx context.Context, req Request) (*Response, error)
 }
 
 // start finds the schema and the recommender, and checks the seed and the context.
-func (s *Service) start(req Request) (*call, error) {
+func (s *Service) start(ctx context.Context, req Request) (*call, error) {
 	compiled := s.schema.Compiled()
 	if compiled == nil {
 		return nil, fail(409, "schema_missing", "no schema has been pushed yet")
@@ -131,7 +141,13 @@ func (s *Service) start(req Request) (*call, error) {
 		return nil, err
 	}
 	c.seed = seed
-	cx, err := checkContext(c.base.sch, req.Context, c.now)
+	if facts, ok := s.ranker.(Facts); ok && req.User != "" {
+		if c.attrs, err = facts.UserAttrs(ctx, domain.UserID(req.User)); err != nil {
+			return nil, fail(500, "internal", "reading the user: %v", err)
+		}
+	}
+	c.optedOut = optedOut(c.base.sch, c.attrs)
+	cx, err := checkContext(c.base.sch, req.Context, c.attrs, c.now)
 	if err != nil {
 		return nil, err
 	}
@@ -139,11 +155,11 @@ func (s *Service) start(req Request) (*call, error) {
 	return c, nil
 }
 
-// readHistory fills the values request-time expressions may read: seed.size, profile.size and
-// $context.x. $user attributes are not read yet, so they are null.
+// readHistory fills the values request-time expressions may read: seed.size and the seed's means,
+// profile.size, $user.x, $context.x and $now.
 func (s *Service) readHistory(ctx context.Context, c *call) error {
 	size := 0
-	if s.history != nil && c.seed.User != "" {
+	if s.history != nil && c.seed.User != "" && !c.optedOut {
 		n, err := s.history.ProfileSize(ctx, c.base.c, c.seed.User)
 		if err != nil {
 			return fail(500, "internal", "reading the user's history: %v", err)
@@ -153,6 +169,21 @@ func (s *Service) readHistory(ctx context.Context, c *call) error {
 	c.env = expr.Env{
 		"seed.size":    domain.Num(float64(c.seed.Size())),
 		"profile.size": domain.Num(float64(size)),
+		"$now":         domain.Time(c.now),
+	}
+	for name, val := range c.attrs {
+		c.env["$user."+name] = val
+	}
+	seedItems := c.seed.Items
+	if c.seed.Item != "" {
+		seedItems = []domain.EntityID{c.seed.Item}
+	}
+	if facts, ok := s.ranker.(Facts); ok && len(seedItems) > 0 {
+		items, err := facts.Items(ctx, c.spec.For, seedItems)
+		if err != nil {
+			return fail(500, "internal", "reading the seed: %v", err)
+		}
+		maps.Copy(c.env, seedStats(items))
 	}
 	for name, val := range c.cx {
 		c.env["$context."+name] = val
@@ -160,9 +191,25 @@ func (s *Service) readHistory(ctx context.Context, c *call) error {
 	return nil
 }
 
+// honourOptOut serves a user who chose not to be profiled with the recommender the schema names for
+// that, when it returns the same kind of thing. Either way their history shapes nothing (NoProfile).
+func (s *Service) honourOptOut(c *call) {
+	if !c.optedOut || c.seed.Kind != schema.SeedUser && c.seed.Kind != schema.SeedUsers {
+		return
+	}
+	use := c.base.sch.Privacy.OptOut.Use
+	next, ok := specFor(c.base.sch, use)
+	if ok && slices.ContainsFunc(next.For, func(e string) bool { return slices.Contains(c.spec.For, e) }) {
+		c.used, c.spec = use, next
+	}
+}
+
 // assignVariant puts the user in an experiment variant or the holdout. A holdout user is served the
 // holdout recommender.
 func (s *Service) assignVariant(c *call) {
+	if c.optedOut {
+		return
+	}
 	c.asg, c.v, c.holdout = s.assign(c.base, c.name, c.seed.User, c.recID, c.env)
 	if c.holdout {
 		c.used = c.base.sch.Holdout.Recommender
@@ -211,7 +258,17 @@ func (c *call) bound() error {
 	if c.spec.Limit != nil && c.spec.Limit.Max > 0 {
 		ceiling = c.spec.Limit.Max
 	}
-	c.limit = min(c.limit, ceiling)
+	c.limit, c.maxLimit = min(c.limit, ceiling), ceiling
+
+	if c.req.Filter != nil {
+		ents := c.spec.For
+		if len(ents) == 0 {
+			ents, _ = c.v.sch.RankedAll()
+		}
+		if issues := schema.ValidateFilter(c.v.sch, c.req.Filter, ents); len(issues) > 0 {
+			return fail(400, "validation_error", "%s: %s", issues[0].Path, issues[0].Message)
+		}
+	}
 
 	c.exclude = make(map[domain.EntityID]bool, len(c.req.Exclude))
 	for _, id := range c.req.Exclude {
@@ -235,46 +292,42 @@ func (c *call) rankInput() RankInput {
 	return RankInput{
 		Recommender: c.used, Spec: c.spec, Compiled: c.v.c, Seed: c.seed, User: c.seed.User, Context: c.cx, Env: c.env,
 		Weights: c.tune.weights, Meta: c.tune.meta, Limit: c.limit, Locale: c.req.Locale,
-		Exclude: c.exclude, Provided: c.provided,
+		Exclude: c.exclude, Provided: c.provided, Filter: c.req.Filter, NoProfile: c.optedOut,
 	}
 }
 
 // respond keeps the list for explain and shapes the answer: excluded items dropped, cut to the
 // limit, reasons only when asked for.
 func (s *Service) respond(c *call, out RankOutput) *Response {
-	scored := make([]domain.ScoredItem, 0, len(out.Items))
-	for _, it := range out.Items {
-		if !c.exclude[it.Item] {
-			scored = append(scored, it)
-		}
-	}
 	entityType := ""
 	if len(c.spec.For) > 0 {
 		entityType = c.spec.For[0]
 	}
-	items := make([]Item, 0, min(c.limit, len(scored)))
-	for _, it := range scored[:min(c.limit, len(scored))] {
-		typ := out.Types[it.Item]
-		if typ == "" {
-			typ = entityType
+	scored := make([]domain.ScoredItem, 0, min(len(out.Items), maxPagedItems))
+	for _, it := range out.Items {
+		if c.exclude[it.Item] || len(scored) == maxPagedItems {
+			continue
 		}
-		item := Item{ID: string(it.Item), Type: typ, Score: it.Score}
-		if c.req.Explain {
-			item.Reason = out.Reasons[it.Item]
+		if it.Type == "" {
+			it.Type = entityType
 		}
-		items = append(items, item)
+		scored = append(scored, it)
 	}
-
-	s.results.put(&stored{
+	st := &stored{
 		RecID: c.recID, Recommender: c.name, Used: c.used, User: c.seed.User, Items: scored,
-		Reasons: out.Reasons, Because: out.Because, Weights: c.tune.weights, Meta: c.tune.meta,
+		Weights: c.tune.weights, Meta: c.tune.meta, Knobs: c.tune.knobs, Clamped: c.tune.clamped,
 		Experiment: c.asg, Holdout: c.holdout, At: c.now,
-	})
-	return &Response{
-		Recommender: c.name, Used: c.used, RecID: c.recID, Items: items, Weights: c.tune.weights,
-		Knobs: c.tune.knobs, Clamped: c.tune.clamped, Experiment: c.asg, Holdout: c.holdout,
-		CandidatesConsidered: out.Candidates, TookMS: float64(time.Since(c.started).Microseconds()) / 1000,
+		Input: c.rankInput(), SchemaHash: c.base.c.Hash, Limit: c.limit, MaxLimit: c.maxLimit, Candidates: out.Candidates,
 	}
+	s.results.put(st)
+
+	n := min(c.limit, len(scored))
+	res := st.response(scored[:n], c.req.Explain)
+	if n < len(scored) {
+		res.NextCursor = encodeCursor(c.recID, n)
+	}
+	res.TookMS = float64(time.Since(c.started).Microseconds()) / 1000
+	return res
 }
 
 // specFor finds a recommender in the schema. A schema without a `recommenders` section has the
@@ -297,6 +350,9 @@ func newID(prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
+// errMissing is an expression that reads something this request does not have.
+var errMissing = errors.New("a value it reads is missing")
+
 func evalNumber(c *schema.Compiled, src string, env expr.Env) (float64, error) {
 	x, err := c.Expr(src)
 	if err != nil {
@@ -305,6 +361,9 @@ func evalNumber(c *schema.Compiled, src string, env expr.Env) (float64, error) {
 	v, err := x.Eval(env)
 	if err != nil {
 		return 0, err
+	}
+	if v.IsNull() {
+		return 0, errMissing
 	}
 	f, ok := v.AsFloat()
 	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {

@@ -45,6 +45,8 @@ type Signal struct {
 	Default float64
 	Params  map[string]any
 	Locked  bool
+	// Transform reshapes the raw value before normalisation; nil when the signal declares none.
+	Transform func(v float64) float64
 }
 
 type Knob struct {
@@ -143,7 +145,15 @@ func Compile(s *Schema, version int, hash string) (*Compiled, error) {
 		sg := s.Signals[id]
 		c.SignalIndex = ensure(c.SignalIndex)
 		c.SignalIndex[id] = len(c.Signals)
-		c.Signals = append(c.Signals, Signal{ID: id, Type: sg.Type, Default: sg.Default, Params: sg.Params, Locked: sg.Locked})
+		sig := Signal{ID: id, Type: sg.Type, Default: sg.Default, Params: sg.Params, Locked: sg.Locked}
+		if sg.Transform != "" {
+			tf, err := transformFunc(Transform(sg.Transform))
+			if err != nil {
+				return nil, fmt.Errorf("signal %q: %w", id, err)
+			}
+			sig.Transform = tf
+		}
+		c.Signals = append(c.Signals, sig)
 		c.Defaults = append(c.Defaults, sg.Default)
 	}
 
@@ -260,7 +270,11 @@ func compileTransform(spec InteractionSpec) (func(float64) float64, error) {
 	if spec.Value == "" {
 		return func(v float64) float64 { return v }, nil
 	}
-	switch spec.Transform {
+	return transformFunc(spec.Transform)
+}
+
+func transformFunc(t Transform) (func(float64) float64, error) {
+	switch t {
 	case "", "identity":
 		return func(v float64) float64 { return v }, nil
 	case TransformLog1p:
@@ -270,7 +284,7 @@ func compileTransform(spec InteractionSpec) (func(float64) float64, error) {
 	case TransformClamp:
 		return func(v float64) float64 { return math.Min(math.Max(v, 0), 1) }, nil
 	}
-	return expr.CompileFloat(string(spec.Transform), "v")
+	return expr.CompileFloat(string(t), "v")
 }
 
 // SignalWeights by id, for responses.

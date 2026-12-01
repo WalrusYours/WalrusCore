@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"gopkg.in/yaml.v3"
@@ -26,6 +27,21 @@ func (l *StringList) UnmarshalYAML(n *yaml.Node) error {
 	default:
 		return fmt.Errorf("line %d: expected a string or a list of strings", n.Line)
 	}
+	return nil
+}
+
+// UnmarshalJSON accepts the same two forms in a request.
+func (l *StringList) UnmarshalJSON(b []byte) error {
+	var one string
+	if json.Unmarshal(b, &one) == nil {
+		*l = StringList{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil {
+		return fmt.Errorf("expected a string or a list of strings")
+	}
+	*l = many
 	return nil
 }
 

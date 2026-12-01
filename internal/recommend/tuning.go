@@ -2,6 +2,7 @@ package recommend
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -119,6 +120,9 @@ func signalWeights(v *view, name string, spec schema.RecommenderSpec, scope []st
 		w := resolved[idx]
 		if rw, has := spec.Weights[id]; has && !driven[idx] {
 			val, err := evalNumber(v.c, string(rw), env)
+			if errors.Is(err, errMissing) {
+				val, err = w, nil // the signal keeps its own weight
+			}
 			if err != nil {
 				return nil, fail(500, "internal", "weight of %s in %s: %v", id, name, err)
 			}

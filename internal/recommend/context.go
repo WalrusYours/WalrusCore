@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/timurcravtov/walrus/internal/domain"
@@ -14,9 +15,9 @@ import (
 
 // checkContext validates a request's context against the schema's `context` block, like ingest
 // validates entities: unknown fields and wrong types are rejected, a field that is not optional
-// is required, and derived fields (hour, weekday, month) are filled from the request time (UTC)
-// and cannot be sent.
-func checkContext(sch *schema.Schema, in map[string]any, now time.Time) (map[string]domain.Value, error) {
+// is required, and derived fields (hour, weekday, month) are filled from the request time
+// and cannot be sent. Derived fields are local to the field's `tz`, which may be kept on the user.
+func checkContext(sch *schema.Schema, in map[string]any, user map[string]domain.Value, now time.Time) (map[string]domain.Value, error) {
 	out := make(map[string]domain.Value, len(sch.Context))
 	for _, name := range slices.Sorted(maps.Keys(in)) {
 		f, ok := sch.Context[name]
@@ -36,7 +37,7 @@ func checkContext(sch *schema.Schema, in map[string]any, now time.Time) (map[str
 		f := sch.Context[name]
 		switch {
 		case f.Derive != "":
-			out[name] = domain.Num(derive(f.Derive, now))
+			out[name] = domain.Num(derive(f.Derive, now.In(zone(f.TZ, out, user))))
 		case !f.Optional:
 			if _, sent := in[name]; !sent {
 				return nil, fail(400, "validation_error", "context.%s is required", name)
@@ -44,6 +45,20 @@ func checkContext(sch *schema.Schema, in map[string]any, now time.Time) (map[str
 		}
 	}
 	return out, nil
+}
+
+// zone is the time zone a derived field is read in: UTC when there is none, or it is not a known one.
+func zone(tz string, context, user map[string]domain.Value) *time.Location {
+	if ref, ok := strings.CutPrefix(tz, "$user."); ok {
+		tz, _ = user[ref].AsString()
+	} else if ref, ok := strings.CutPrefix(tz, "$context."); ok {
+		tz, _ = context[ref].AsString()
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil || tz == "" || tz == "Local" {
+		return time.UTC
+	}
+	return loc
 }
 
 func derive(kind string, t time.Time) float64 {

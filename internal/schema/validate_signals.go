@@ -191,7 +191,29 @@ func (v *validator) signalParams(p string, sg SignalSpec) {
 			return ""
 		})
 		v.durationParam(p, params, "gap", false)
+	case "related_activity":
+		names("of", false, nil)
+		rel, _ := str("relation")
+		dir, _ := str("direction")
+		hops, _ := trendNumber(params["hops"])
+		v.relationRef(p+".relation", RelationRef{Relation: rel, Direction: dir, Hops: int(hops)})
+		intParam("hops", 1)
+	case "upcoming":
+		attr("on", true, func(a AttributeSpec) string {
+			if a.Type != TypeTimestamp {
+				return fmt.Sprintf("upcoming needs a timestamp attribute, %q is %s", params["on"], a.Type)
+			}
+			return ""
+		})
+		v.durationParam(p, params, "half_life", true)
 	case "mutual_connections":
+		if rel, ok := str("relation"); ok {
+			v.relationRef(p+".relation", RelationRef{Relation: rel})
+			if _, both := params["via"]; both {
+				v.add(p+".via", "use relation or via, not both")
+			}
+			return
+		}
 		via, ok := str("via")
 		switch {
 		case !ok:

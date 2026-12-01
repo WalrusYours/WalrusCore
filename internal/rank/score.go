@@ -17,8 +17,7 @@ var nan = math.NaN()
 type ranking struct {
 	*snapshot
 	in      recommend.RankInput
-	seedAgg float64    // how seed items combine: 0 is the mean, 1 is the best match
-	model   *userModel // the request's neighbours, when a signal needs them
+	seedAgg float64 // how seed items combine: 0 is the mean, 1 is the best match
 }
 
 func newRanking(s *snapshot, in recommend.RankInput) *ranking {
@@ -89,11 +88,7 @@ type column struct {
 	why    func(c int) string
 }
 
-type scoredCand struct {
-	item    domain.ScoredItem
-	reason  string
-	because map[string]string
-}
+type scoredCand struct{ item domain.ScoredItem }
 
 // score computes every signal with a weight, normalises each within the candidates, and sums
 // weight times normalised value. The per-signal products are kept: they are the explanation.
@@ -111,7 +106,20 @@ func (rk *ranking) score() []scoredCand {
 			continue
 		}
 		raw, why := t.score(rk, id, spec)
-		cols = append(cols, column{id: id, spec: spec, weight: w, norm: normalise(raw, spec.Normalise), why: why})
+		if tf := rk.c.Signals[rk.c.SignalIndex[id]].Transform; tf != nil {
+			for c, v := range raw {
+				if raw[c] = tf(v); math.IsInf(raw[c], 0) {
+					raw[c] = nan
+				}
+			}
+		}
+		norm := normalise(raw, spec.Normalise)
+		if spec.Cap != nil {
+			for c := range norm {
+				norm[c] = min(norm[c], *spec.Cap)
+			}
+		}
+		cols = append(cols, column{id: id, spec: spec, weight: w, norm: norm, why: why})
 	}
 
 	type row struct {
@@ -121,7 +129,7 @@ func (rk *ranking) score() []scoredCand {
 	}
 	rows := make([]row, len(rk.candidates))
 	for c, i := range rk.candidates {
-		item := domain.ScoredItem{Item: rk.items[i].ID, Signals: make(map[string]float64, len(cols))}
+		item := domain.ScoredItem{Item: rk.items[i].ID, Type: rk.typ, Signals: make(map[string]float64, len(cols))}
 		contrib := make([]float64, len(cols))
 		for k, col := range cols {
 			contrib[k] = col.weight * col.norm[c]
@@ -143,7 +151,7 @@ func (rk *ranking) score() []scoredCand {
 	for n, r := range rows {
 		out[n] = scoredCand{item: r.item}
 		if n < explained {
-			out[n].because, out[n].reason = explain(cols, r.cand, r.contrib)
+			out[n].item.Because, out[n].item.Reason = explain(cols, r.cand, r.contrib)
 		}
 	}
 	return out
@@ -197,6 +205,24 @@ func normalise(raw []float64, how string) []float64 {
 	case "none":
 		for _, i := range known {
 			out[i] = raw[i]
+		}
+		return out
+	case "zscore":
+		mean, dev := 0.0, 0.0
+		for _, i := range known {
+			mean += raw[i] / float64(len(known))
+		}
+		for _, i := range known {
+			dev += (raw[i] - mean) * (raw[i] - mean) / float64(len(known))
+		}
+		dev = math.Sqrt(dev)
+		for i := range out {
+			switch {
+			case math.IsNaN(raw[i]) || dev == 0:
+				out[i] = 0 // the mean: no information either way
+			default:
+				out[i] = (raw[i] - mean) / dev
+			}
 		}
 		return out
 	case "rank":

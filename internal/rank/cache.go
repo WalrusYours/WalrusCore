@@ -1,6 +1,7 @@
 package rank
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 // time-based signals.
 type snapshotCache struct {
 	mu      sync.Mutex
+	version uint64
+	shared  map[string]*catalogue // per entity type, for the version
 	max     int
 	ttl     time.Duration
 	entries map[string]cached
@@ -41,9 +44,41 @@ func (c *snapshotCache) get(key string, now time.Time) (*snapshot, bool) {
 	return e.snap, true
 }
 
-func (c *snapshotCache) put(key string, s *snapshot, now time.Time) {
+// turn moves the cache to a store version. Nothing built from another version can be asked for again,
+// so it is let go at once: deleted data must not linger here.
+func (c *snapshotCache) turn(version uint64) {
+	if version == c.version && c.shared != nil {
+		return
+	}
+	c.version, c.shared = version, map[string]*catalogue{}
+	clear(c.entries)
+	c.order = nil
+}
+
+func (c *snapshotCache) catalogue(typ string, version uint64) (*catalogue, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cat, ok := c.shared[typ]
+	return cat, ok && c.version == version
+}
+
+func (c *snapshotCache) putCatalogue(typ string, version uint64, cat *catalogue) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if version < c.version {
+		return // a newer one is already here
+	}
+	c.turn(version)
+	c.shared[typ] = cat
+}
+
+func (c *snapshotCache) put(key string, version uint64, s *snapshot, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if version < c.version {
+		return
+	}
+	c.turn(version)
 	if _, ok := c.entries[key]; !ok {
 		c.order = append(c.order, key)
 	}
@@ -59,12 +94,17 @@ func (c *snapshotCache) put(key string, s *snapshot, now time.Time) {
 func snapshotKey(in recommend.RankInput, version uint64) string {
 	var b strings.Builder
 	// the compiled schema is cached per version and experiment variant, so its address names both
-	fmt.Fprintf(&b, "%p|%d|%s|%s|%s|%s", in.Compiled, version, in.Recommender, in.User, in.Seed.Kind, in.Seed.Item)
+	// ids are quoted: two requests must never share a key because an id contains a separator
+	fmt.Fprintf(&b, "%p|%d|%s|%q|%s|%q|%t", in.Compiled, version, in.Recommender, in.User, in.Seed.Kind, in.Seed.Item, in.NoProfile)
 	for _, id := range in.Seed.Items {
-		b.WriteString("|i:" + string(id))
+		fmt.Fprintf(&b, "|i:%q", id)
 	}
 	for _, u := range in.Seed.Users {
-		b.WriteString("|u:" + string(u))
+		fmt.Fprintf(&b, "|u:%q", u)
+	}
+	if in.Filter != nil {
+		raw, _ := json.Marshal(in.Filter)
+		fmt.Fprintf(&b, "|f:%s", raw)
 	}
 	names := make([]string, 0, len(in.Context))
 	for n := range in.Context {
@@ -72,7 +112,8 @@ func snapshotKey(in recommend.RankInput, version uint64) string {
 	}
 	slices.Sort(names)
 	for _, n := range names {
-		b.WriteString("|c:" + n + "=" + in.Context[n].String())
+		raw, _ := json.Marshal(in.Context[n])
+		fmt.Fprintf(&b, "|c:%s=%s", n, raw)
 	}
 	return b.String()
 }

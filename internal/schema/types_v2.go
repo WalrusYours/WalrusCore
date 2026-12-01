@@ -27,6 +27,7 @@ type ContextField struct {
 	Range    *[2]float64 `yaml:"range,omitempty"`
 	Optional bool        `yaml:"optional,omitempty"`
 	Derive   string      `yaml:"derive,omitempty"`
+	TZ       string      `yaml:"tz,omitempty"` // for derived fields: a zone, or where to read one
 }
 
 var ContextDerivations = []string{"hour", "weekday", "month"}
@@ -112,7 +113,7 @@ func (r RecommenderSpec) EffectiveSeed() string {
 
 var CandidateSources = []string{
 	"item_neighbors", "user_neighbors", "factors", "trend", "popular", "fresh", "unexposed",
-	"co_occurrence", "sequence", "mutuals", "provided",
+	"co_occurrence", "sequence", "mutuals", "related", "provided",
 }
 
 type CandidateSource struct {

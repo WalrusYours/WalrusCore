@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,11 +33,11 @@ type fakeRanker struct {
 
 func (f *fakeRanker) Rank(_ context.Context, in RankInput) (RankOutput, error) {
 	f.got, f.calls = in, f.calls+1
-	reasons := map[domain.EntityID]string{}
-	for _, it := range f.items {
-		reasons[it.Item] = "because " + string(it.Item)
+	items := slices.Clone(f.items)
+	for i := range items {
+		items[i].Reason = "because " + string(items[i].Item)
 	}
-	return RankOutput{Items: f.items, Reasons: reasons, Candidates: 42}, nil
+	return RankOutput{Items: items, Candidates: 42}, nil
 }
 
 func newService(t *testing.T, yamlText string, r Ranker) *Service {
@@ -362,8 +363,8 @@ func TestExplainByRecID(t *testing.T) {
 	if _, err = s.ExplainRec("rec_nope", "a"); err == nil || !strings.Contains(code(err), "404 unknown_recommendation") {
 		t.Errorf("unknown rec_id: %v", err)
 	}
-	// lists are kept for a minute
-	s.results.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	// lists are kept for 15 minutes
+	s.results.now = func() time.Time { return time.Now().Add(16 * time.Minute) }
 	if _, err = s.ExplainRec(r.RecID, "a"); err == nil || !strings.Contains(code(err), "unknown_recommendation") {
 		t.Errorf("expired list: %v", err)
 	}

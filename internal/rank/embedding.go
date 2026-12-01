@@ -90,7 +90,7 @@ func prepareEmbedding(s *snapshot, id string, spec schema.SignalSpec) any {
 			d.row[i], d.rowItem[r] = r, i
 		}
 	}
-	if s.user == "" {
+	if s.user == "" || !s.personal {
 		return d
 	}
 	counted := map[string]bool{}
@@ -103,7 +103,7 @@ func prepareEmbedding(s *snapshot, id string, spec schema.SignalSpec) any {
 		}
 		pos, ok := s.index[it.Target]
 		rule, known := s.c.Interactions[it.Type]
-		if !ok || !known || d.row[pos] < 0 {
+		if !ok || !known || rule.Target != s.typ || d.row[pos] < 0 {
 			continue
 		}
 		w, err := rule.EdgeWeight(it.Value)
@@ -122,12 +122,7 @@ func prepareEmbedding(s *snapshot, id string, spec schema.SignalSpec) any {
 func (d *embeddingData) fit(meta map[string]float64) *factors.Fit {
 	entries := make([]factors.Entry, 0, len(d.history))
 	for _, h := range d.history {
-		w := h.weight * metaScale(meta, "interactions."+h.typ+".weight_scale")
-		if h.halfLife > 0 {
-			half := float64(h.halfLife) * metaScale(meta, "interactions.half_life_scale") * metaScale(meta, "interactions."+h.typ+".half_life_scale")
-			w *= math.Exp2(-float64(h.age) / half)
-		}
-		entries = append(entries, factors.Entry{Row: h.row, Value: w})
+		entries = append(entries, factors.Entry{Row: h.row, Value: fade(h.weight, h.typ, h.halfLife, h.age, meta)})
 	}
 	fit, err := d.model.FoldIn(entries)
 	if err != nil { // only a degenerate model; score everything alike rather than fail the request
@@ -171,7 +166,7 @@ func embedding(rk *ranking, id string, spec schema.SignalSpec) ([]float64, func(
 			}
 			var picked []string
 			for _, con := range fit.Contributions(row) {
-				if item := d.rowItem[con.Row]; con.Value > 0 && con.Row != row && item >= 0 {
+				if item := d.rowItem[con.Row]; con.Value > 0 && con.Row != row && item >= 0 && rk.mayName(item) {
 					picked = append(picked, rk.name(item))
 				}
 				if len(picked) == 3 {
@@ -217,7 +212,7 @@ func (s *snapshot) factorCandidates(src schema.CandidateSource, cap int) []int {
 	case schema.SeedUser:
 		rows := d.fit(nil).Top(cap, func(row int) bool {
 			item := d.rowItem[row]
-			return item < 0 || s.inSeed[item]
+			return item < 0 || s.inSeed[item] || !s.allowed[item]
 		})
 		out := make([]int, len(rows))
 		for k, row := range rows {
@@ -237,7 +232,7 @@ func (s *snapshot) factorCandidates(src schema.CandidateSource, cap int) []int {
 				}
 			}
 		}
-		return topIndices(best, cap, s.inSeed)
+		return s.top(best, cap)
 	}
 	return nil
 }

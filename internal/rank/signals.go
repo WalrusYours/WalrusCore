@@ -8,6 +8,7 @@ import (
 
 	"github.com/timurcravtov/walrus/internal/domain"
 	"github.com/timurcravtov/walrus/internal/geo"
+	"github.com/timurcravtov/walrus/internal/recommend"
 	"github.com/timurcravtov/walrus/internal/schema"
 )
 
@@ -35,20 +36,62 @@ var signalTypes = map[string]signalType{
 	"context_match":    {score: contextMatch},
 	"provided":         {score: providedScores},
 	"embedding":        {prepare: prepareEmbedding, score: embedding},
+
+	"mutual_connections": {prepare: prepareMutuals, score: mutualConnections},
+	"related_activity":   {prepare: prepareRelatedActivity, score: relatedActivity},
+	"upcoming":           {score: upcoming},
 }
 
-func itemNeighbors(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, func(int) string) {
+// itemNeighbors scores each candidate by how similar it is to what the request starts from. Seed items
+// count alike and fold with the seed aggregate. A user seed is their taste: each thing they did counts
+// as strongly as it was, faded by its age, and a dislike counts against what is like it.
+func itemNeighbors(rk *ranking, id string, spec schema.SignalSpec) ([]float64, func(int) string) {
 	sel, weights := rk.selectTerms(strList(spec.Params["terms"])), rk.termWeights()
-	raw, best := rk.bySeed(func(cand, k int) float64 { return weighted(rk.sims[cand][k], weights, sel) })
+	of := rk.refWeights(id, spec)
+	byTaste := rk.spec.EffectiveSeed() == schema.SeedUser
+	total := 0.0
+	var used []int
+	for k, w := range of {
+		total += math.Abs(w)
+		if w != 0 {
+			used = append(used, k)
+		}
+	}
+
+	raw := make([]float64, len(rk.candidates))
+	for c, i := range rk.candidates {
+		vals := make([]float64, 0, len(used))
+		for _, k := range used {
+			sim := rk.refSim(i, k, sel, weights)
+			raw[c] += of[k] * sim
+			vals = append(vals, sim)
+		}
+		switch {
+		case !byTaste:
+			raw[c] = rk.combine(vals)
+		case total > 0:
+			raw[c] /= total
+		}
+	}
 	return raw, func(c int) string {
-		seeds := best(c)
-		if len(seeds) == 0 {
+		i, best, most := rk.candidates[c], -1, 0.0
+		for _, k := range used {
+			if x := of[k] * rk.refSim(i, k, sel, weights); x > most {
+				best, most = k, x
+			}
+		}
+		if best < 0 {
 			return ""
 		}
-		if text := rk.termPhrase(rk.candidates[c], seeds[0], sel, weights); text != "" {
-			return text
+		r := &rk.refs[best]
+		name := rk.nameOf(r.typ, r.ent)
+		words := "Similar to " + name
+		if r.pos >= 0 {
+			if said := rk.termPhrase(i, r.pos, sel, weights); said != "" {
+				words = said
+			}
 		}
-		return "Similar to " + rk.names(seeds)
+		return rk.say(spec, words, map[string]string{"seed_items": name})
 	}
 }
 
@@ -65,20 +108,24 @@ func coOccurrence(rk *ranking, id string, spec schema.SignalSpec) ([]float64, fu
 		if len(seeds) == 0 {
 			return ""
 		}
-		return rk.say(spec, "Added to the same playlists as {seed_items}, {count} times", map[string]string{
+		return rk.say(spec, "Often found together with {seed_items}, {count} times", map[string]string{
 			"seed_items": rk.names(seeds),
 			"count":      fmt.Sprint(p.co[seeds[0]][rk.candidates[c]]),
 		})
 	}
 }
 
-func prepareUsers(s *snapshot, _ string, _ schema.SignalSpec) any { return s.userProfiles() }
+func prepareUsers(s *snapshot, id string, spec schema.SignalSpec) any {
+	p := s.peopleSpec(id, spec)
+	s.preparePeople(p)
+	return p
+}
 
 // userNeighbours scores each candidate by what the most similar users have: the similarity-weighted
 // average of their weight on it, as a share of the total similarity. It needs min_neighbors users
 // with the item before it counts at all.
-func userNeighbours(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, func(int) string) {
-	m := rk.userModel()
+func userNeighbours(rk *ranking, id string, spec schema.SignalSpec) ([]float64, func(int) string) {
+	m := rk.neighboursFor(rk.prepared[id].(peopleSpec), rk.blendUser(), rk.in.Meta)
 	need := max(1, intParam(spec.Params["min_neighbors"]))
 	raw := make([]float64, len(rk.candidates))
 	if m.totalSim > 0 {
@@ -102,7 +149,7 @@ func userNeighbours(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, f
 		if n > 1 {
 			who = fmt.Sprintf("%d people", n)
 		}
-		return rk.say(spec, "Also in the playlists of "+who+" with similar taste", nil)
+		return rk.say(spec, "Liked by "+who+" with similar taste", map[string]string{"neighbors": fmt.Sprint(n)})
 	}
 }
 
@@ -146,6 +193,9 @@ func attributeTarget(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, 
 	raw := make([]float64, len(rk.candidates))
 	attr := str(spec.Params["on"])
 	target, ok := rk.target(str(spec.Params["target"]), attr)
+	if v, set := rk.in.Meta["attribute."+rk.typ+"."+attr+".target"]; set {
+		target, ok = v, true
+	}
 	lo, hi := rk.scale(attr)
 	if attr == "" || !ok || hi <= lo {
 		return raw, nil
@@ -160,7 +210,7 @@ func attributeTarget(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, 
 		if !ok {
 			return ""
 		}
-		return rk.say(spec, "Close to the list's usual {attr} ({value} against {target})", map[string]string{
+		return rk.say(spec, "Close to the usual {attr} ({value} against {target})", map[string]string{
 			"attr": humanise(attr), "value": num(f), "target": num(target),
 		})
 	}
@@ -170,15 +220,20 @@ func attributeTarget(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, 
 // context value.
 func (s *snapshot) target(ref, attr string) (float64, bool) {
 	switch {
-	case ref == "seed.mean":
-		sum, n := 0.0, 0
+	case ref == "seed.mean", ref == "seed.median":
+		var vals []float64
 		for _, seedItem := range s.seed {
 			if f, ok := s.items[seedItem].Attrs[attr].AsFloat(); ok {
-				sum += f
-				n++
+				vals = append(vals, f)
 			}
 		}
-		return sum / float64(max(n, 1)), n > 0
+		if len(vals) == 0 {
+			return 0, false
+		}
+		if ref == "seed.median" {
+			return recommend.Median(vals), true
+		}
+		return recommend.Mean(vals), true
 	case strings.HasPrefix(ref, "$"):
 		return s.env[ref].AsFloat()
 	}
@@ -202,7 +257,7 @@ func prepareGlobalCount(s *snapshot, _ string, spec schema.SignalSpec) any {
 		if len(of) > 0 {
 			counted = contains(of, it.Type)
 		}
-		if counted && !it.TS.Before(since) {
+		if counted && s.targets(it.Type) && !it.TS.Before(since) {
 			counts[it.Target]++
 		}
 	}
@@ -229,17 +284,21 @@ func globalCount(rk *ranking, id string, spec schema.SignalSpec) ([]float64, fun
 	}
 }
 
-// exposure is how many interactions each item has, and from how many people. The store holds no
-// impressions, so interactions stand in for exposure.
+// exposure is how often each item was shown, and to how many people. Without exposure events to count,
+// interactions stand in for them.
 type exposure struct {
 	counts map[domain.EntityID]float64
 	people map[domain.EntityID]int
 }
 
-func prepareExposure(s *snapshot, _ string, _ schema.SignalSpec) any {
+func prepareExposure(s *snapshot, _ string, spec schema.SignalSpec) any {
+	of := strList(spec.Params["of"])
 	e := exposure{counts: map[domain.EntityID]float64{}, people: map[domain.EntityID]int{}}
 	seen := map[domain.EntityID]map[domain.UserID]bool{}
 	for _, it := range s.interactions {
+		if !s.targets(it.Type) || len(of) > 0 && !contains(of, it.Type) {
+			continue
+		}
 		e.counts[it.Target]++
 		if seen[it.Target] == nil {
 			seen[it.Target] = map[domain.UserID]bool{}
@@ -262,11 +321,11 @@ func lowExposure(rk *ranking, id string, spec schema.SignalSpec) ([]float64, fun
 	return raw, func(c int) string {
 		switch n := e.people[rk.items[rk.candidates[c]].ID]; n {
 		case 0:
-			return rk.say(spec, "Nobody has played or added it yet", nil)
+			return rk.say(spec, "Nobody has seen it yet", nil)
 		case 1:
-			return rk.say(spec, "Only one person has played or added it", nil)
+			return rk.say(spec, "Seen by only one person", nil)
 		default:
-			return rk.say(spec, fmt.Sprintf("Only %d people have played or added it", n), nil)
+			return rk.say(spec, fmt.Sprintf("Seen by only %d people", n), nil)
 		}
 	}
 }
@@ -285,7 +344,7 @@ func ageDecay(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, func(in
 	}
 	for c, i := range rk.candidates {
 		if t, ok := rk.items[i].Attrs[attr].AsTime(); ok {
-			raw[c] = math.Exp2(-float64(rk.now.Sub(t)) / float64(half))
+			raw[c] = math.Exp2(-float64(max(rk.now.Sub(t), 0)) / float64(half))
 		}
 	}
 	return raw, func(c int) string {
@@ -293,7 +352,10 @@ func ageDecay(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, func(in
 		if !ok {
 			return ""
 		}
-		return rk.say(spec, fmt.Sprintf("Released in %d", t.Year()), nil)
+		if t.After(rk.now) {
+			return rk.say(spec, "New", nil)
+		}
+		return rk.say(spec, "From "+span(rk.now.Sub(t))+" ago", nil)
 	}
 }
 
@@ -323,7 +385,7 @@ func contextMatch(rk *ranking, _ string, spec schema.SignalSpec) ([]float64, fun
 		if len(hit) == 0 {
 			return ""
 		}
-		return rk.say(spec, "Matches "+list(quote(hit), 3)+" from the title", nil)
+		return rk.say(spec, "Matches "+list(quote(hit), 3), nil)
 	}
 }
 

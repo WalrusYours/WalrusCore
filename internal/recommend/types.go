@@ -31,6 +31,10 @@ type Request struct {
 	Locale      string                        `json:"locale,omitempty"`
 	Explain     bool                          `json:"explain,omitempty"`
 	Scores      map[string]map[string]float64 `json:"scores,omitempty"`
+	// Filter narrows the list for this request, in the language of the schema's constraints.
+	Filter *schema.Condition `json:"filter,omitempty"`
+	// Cursor continues an earlier list; see Response.NextCursor.
+	Cursor string `json:"cursor,omitempty"`
 }
 
 // Seed is what a recommendation is relative to; exactly the field the seed type needs is set.
@@ -77,6 +81,7 @@ type Response struct {
 	Clamped              []string           `json:"clamped"`
 	Experiment           *Assignment        `json:"experiment,omitempty"`
 	Holdout              bool               `json:"holdout,omitempty"`
+	NextCursor           string             `json:"next_cursor,omitempty"` // absent at the end of the list
 	CandidatesConsidered int                `json:"candidates_considered"`
 	TookMS               float64            `json:"took_ms"`
 }
@@ -97,15 +102,16 @@ type RankInput struct {
 	Locale   string
 	Exclude  map[domain.EntityID]bool
 	Provided map[string]map[domain.EntityID]float64
+	Filter   *schema.Condition // validated; only narrows
+	// NoProfile: the user chose not to be profiled, so their history must not shape the list. It still
+	// feeds the hard filters (what they hid stays hidden).
+	NoProfile bool
 }
 
 type RankOutput struct {
-	Items   []domain.ScoredItem // best first, with per-signal contributions in Signals
-	Reasons map[domain.EntityID]string
-	// Because says, per item and signal, what the signal found: the words behind that signal's share
-	// of the score. Signals that contributed nothing have no entry.
-	Because    map[domain.EntityID]map[string]string
-	Types      map[domain.EntityID]string
+	// Items are best first, with per-signal contributions in Signals. Reason and Because are filled in
+	// for at least the first Limit of them.
+	Items      []domain.ScoredItem
 	Candidates int
 }
 

@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
+	_ "time/tzdata" // zones are known wherever the engine runs
 
 	"github.com/timurcravtov/walrus/internal/schema/expr"
 )
@@ -77,6 +79,9 @@ func (v *validator) context() {
 		if f.Range != nil && (f.Type != TypeInt && f.Type != TypeFloat || !(f.Range[0] < f.Range[1])) {
 			v.add(p+".range", "range applies to int and float fields, as [min, max] with min < max")
 		}
+		if f.TZ != "" {
+			v.timeZone(p+".tz", f)
+		}
 		if f.Derive != "" {
 			if !slices.Contains(ContextDerivations, f.Derive) {
 				v.add(p+".derive", "derive must be one of %s", strings.Join(ContextDerivations, ", "))
@@ -84,6 +89,28 @@ func (v *validator) context() {
 			if f.Type != TypeInt {
 				v.add(p+".type", "a derived field is an int")
 			}
+		}
+	}
+}
+
+// timeZone checks `tz`: an IANA zone, or where the request keeps one.
+func (v *validator) timeZone(p string, f ContextField) {
+	switch {
+	case f.Derive == "":
+		v.add(p, "tz applies to a derived field")
+	case strings.HasPrefix(f.TZ, "$user."):
+		name := strings.TrimPrefix(f.TZ, "$user.")
+		if a, ok := v.s.Entities["user"].Attributes[name]; !ok || a.Type != TypeString && a.Type != TypeCategorical {
+			v.add(p, "$user.%s must be a string attribute of user holding a zone such as Europe/Chisinau", name)
+		}
+	case strings.HasPrefix(f.TZ, "$context."):
+		name := strings.TrimPrefix(f.TZ, "$context.")
+		if c, ok := v.s.Context[name]; !ok || c.Derive != "" || c.Type != TypeString && c.Type != TypeCategorical {
+			v.add(p, "$context.%s must be a string context field holding a zone such as Europe/Chisinau", name)
+		}
+	default:
+		if _, err := time.LoadLocation(f.TZ); err != nil || f.TZ == "Local" {
+			v.add(p, "%q is not a time zone such as Europe/Chisinau", f.TZ)
 		}
 	}
 }
@@ -143,6 +170,7 @@ func (v *validator) exprRefs(p, src string, ents []string, allowed int) {
 			default:
 				v.add(p, "%s: use seed.size, seed.mean.<attribute> or seed.median.<attribute>", name)
 			}
+		case name == "$now" && allowed&refContext != 0:
 		case name == "profile.size" && allowed&refProfile != 0:
 		case name == "age" && allowed&refAge != 0:
 		default:
@@ -157,7 +185,7 @@ func describeRefs(allowed int) string {
 		bit  int
 		text string
 	}{
-		{refItem, "$item.<attribute>"}, {refUser, "$user.<attribute>"}, {refContext, "$context.<field>"},
+		{refItem, "$item.<attribute>"}, {refUser, "$user.<attribute>"}, {refContext, "$context.<field>, $now"},
 		{refSeed, "seed.size, seed.mean.<attribute>"}, {refProfile, "profile.size"}, {refAge, "age"},
 	} {
 		if allowed&r.bit != 0 {
@@ -366,6 +394,7 @@ func (v *validator) recommenderExists(name string) bool {
 var (
 	candidateSignalType = map[string]string{
 		"trend": "trend", "co_occurrence": "co_occurrence", "sequence": "sequence", "mutuals": "mutual_connections",
+		"related": "related_activity",
 		"factors": "embedding",
 	}
 	itemSeeds = []string{SeedItem, SeedItems, SeedSession}
@@ -473,6 +502,10 @@ func (v *validator) recommenderCandidates(p, name string, r RecommenderSpec, see
 		case "item_neighbors":
 			if seed == SeedNone {
 				v.add(cp+".source", "item_neighbors needs something to be similar to; seed none has nothing")
+			}
+		case "related":
+			if seed == SeedNone || seed == SeedUsers {
+				v.add(cp+".source", "related needs a person whose friends it can read")
 			}
 		case "factors":
 			if seed == SeedNone {
