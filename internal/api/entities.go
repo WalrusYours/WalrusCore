@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/timurcravtov/walrus/internal/domain"
 	"github.com/timurcravtov/walrus/internal/ingest"
@@ -16,9 +17,11 @@ func (s *Server) routeEntities() {
 	s.mux.HandleFunc("GET /v1/entities", s.requireAdmin(s.countEntities))
 	s.mux.HandleFunc("GET /v1/entities/{type}/{id}", s.requireAdmin(s.getEntity))
 	s.mux.HandleFunc("PUT /v1/entities/{type}/{id}", s.requireAdmin(s.putEntity))
+	s.mux.HandleFunc("DELETE /v1/entities/{type}/{id}", s.requireAdmin(s.deleteEntity))
 	s.mux.HandleFunc("POST /v1/import", s.requireAdmin(s.importEntities))
 	s.mux.HandleFunc("POST /v1/interactions", s.requireAdmin(s.postInteractions))
 	s.mux.HandleFunc("GET /v1/interactions", s.requireAdmin(s.countInteractions))
+	s.mux.HandleFunc("DELETE /v1/interactions", s.requireAdmin(s.deleteInteractions))
 }
 
 // putEntity creates or replaces one entity: 201 when it is new, 200 when it replaced one.
@@ -46,6 +49,35 @@ func (s *Server) putEntity(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, entityView(e))
+}
+
+// deleteEntity removes an entity with every event on it, and for a user every event by them.
+func (s *Server) deleteEntity(w http.ResponseWriter, r *http.Request) {
+	typ, id := r.PathValue("type"), domain.EntityID(r.PathValue("id"))
+	n, err := s.ingest.DeleteEntity(r.Context(), typ, id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	s.rec.Forget(typ, id)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "interactions": n})
+}
+
+// deleteInteractions removes the events that match every field given: ?user=&type=&target=&ts=.
+func (s *Server) deleteInteractions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	for name := range q {
+		if !slices.Contains([]string{"user", "type", "target", "ts"}, name) {
+			writeError(w, http.StatusBadRequest, "validation_error", "unknown parameter "+name+"; use user, type, target and ts")
+			return
+		}
+	}
+	n, err := s.ingest.DeleteInteractions(r.Context(), q.Get("user"), q["type"], q.Get("target"), q.Get("ts"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": n})
 }
 
 // importEntities reads JSON Lines, one entity per line, for loading a whole catalogue.
