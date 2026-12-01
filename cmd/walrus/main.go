@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -41,19 +42,26 @@ func newInstanceID() string {
 	return hex.EncodeToString(b)
 }
 
-// openStore connects to Neo4j when NEO4J_URI is set. Without it everything is kept in memory and gone
-// when the process stops, which is for trying things out.
+// openStore connects to Neo4j, by default the development database on this machine. NEO4J_URI=memory
+// keeps everything in memory instead, gone when the process stops.
 func openStore(ctx context.Context, getenv func(string) string) (store.Store, func(), error) {
-	cfg := resolveNeo4j(getenv)
-	if cfg.URI == "" {
-		slog.Warn("NEO4J_URI is not set: data is kept in memory and lost when the engine stops")
+	cfg, err := resolveStore(getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Memory {
+		slog.Warn("NEO4J_URI is memory: data is lost when the engine stops")
 		return memory.New(), func() {}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, cfg.Wait)
 	defer cancel()
 	started := time.Now()
-	st, err := neo4j.Open(ctx, cfg)
+	slog.Info("connecting to the database", "uri", cfg.URI)
+	st, err := neo4j.Open(ctx, cfg.Config)
 	if err != nil {
+		if cfg.Default {
+			err = fmt.Errorf("%w (start it with: docker run -d --name walrus-neo4j-dev -p 127.0.0.1:7687:7687 -e NEO4J_AUTH=neo4j/%s -v walrus-neo4j-dev:/data neo4j:5 ; or set NEO4J_URI=memory)", err, devNeo4jPassword)
+		}
 		return nil, nil, err
 	}
 	slog.Info("store loaded", "uri", cfg.URI, "ms", time.Since(started).Milliseconds())

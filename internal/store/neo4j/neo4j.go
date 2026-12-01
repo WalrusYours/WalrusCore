@@ -66,7 +66,10 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	s := &Store{InMemoryStore: memory.New(), db: db, ns: cfg.Namespace}
 	for {
-		err = db.VerifyConnectivity(ctx)
+		// a database that is still starting may accept a connection and then say nothing
+		try, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = db.VerifyConnectivity(try)
+		cancel()
 		if err == nil {
 			break
 		}

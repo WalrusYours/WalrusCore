@@ -81,3 +81,32 @@ func TestTrainIntervalRefusesNonsense(t *testing.T) {
 		}
 	}
 }
+
+func TestTheDefaultDatabaseIsTheDevelopmentOneOnThisMachine(t *testing.T) {
+	cfg, err := resolveStore(fakeEnv(nil))
+	if err != nil || !cfg.Default || cfg.Memory || cfg.URI != "bolt://127.0.0.1:7687" || cfg.User != "neo4j" || cfg.Password != "walrus-dev-password" {
+		t.Errorf("defaults = %+v, %v", cfg, err)
+	}
+	if cfg, err := resolveStore(fakeEnv(map[string]string{"NEO4J_URI": "memory"})); err != nil || !cfg.Memory {
+		t.Errorf("memory = %+v, %v", cfg, err)
+	}
+}
+
+func TestTheDevelopmentPasswordNeverLeavesThisMachine(t *testing.T) {
+	for uri, local := range map[string]bool{
+		"bolt://localhost:7687": true, "neo4j://127.0.0.1:9999": true, "bolt://[::1]:7687": true,
+		"bolt://neo4j:7687": false, "neo4j+s://db.example.com": false, "bolt://10.0.0.5:7687": false, "://bad": false,
+		"bolt://localhost.example.com:7687": false,
+	} {
+		cfg, err := resolveStore(fakeEnv(map[string]string{"NEO4J_URI": uri}))
+		if (err == nil) != local {
+			t.Errorf("%s without a password: %v", uri, err)
+		}
+		if !local && cfg.Password != "" {
+			t.Errorf("%s was given the development password", uri)
+		}
+		if cfg, err := resolveStore(fakeEnv(map[string]string{"NEO4J_URI": uri, "NEO4J_PASSWORD": "p"})); err != nil || cfg.Password != "p" || cfg.Default {
+			t.Errorf("%s with a password: %+v, %v", uri, cfg, err)
+		}
+	}
+}

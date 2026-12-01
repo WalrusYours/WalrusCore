@@ -188,9 +188,10 @@ contributed says in words what it found, using the actual songs, genres and numb
 | 404 | `unknown_recommendation`, `unknown_item` | The `rec_id` expired, or the item was not in that list. |
 | 409 | `schema_missing` | Nothing has been pushed yet. |
 
-> **Status.** Entities, interactions, schema versions and trained models are kept in Neo4j when `NEO4J_URI` is
-> set (the compose file sets it) and survive a restart; without it they are kept in memory, for trying things
-> out. Reads are answered from a copy in memory, so the data must fit there and one engine owns one database
+> **Status.** Entities, interactions, schema versions and trained models are kept in Neo4j and survive a
+> restart. `NEO4J_URI` defaults to the development database on this machine (`bolt://127.0.0.1:7687`,
+> `neo4j` / `walrus-dev-password`); a database elsewhere needs `NEO4J_PASSWORD`, and `NEO4J_URI=memory` keeps
+> nothing. From source: `go run ./cmd/walrus` (the package, not `main.go`). Reads are answered from a copy in memory, so the data must fit there and one engine owns one database
 > (or one `WALRUS_NAMESPACE` in it).
 >
 > The ranker supports these so far. Anything else a schema asks for is skipped, never fatal, and the schema push

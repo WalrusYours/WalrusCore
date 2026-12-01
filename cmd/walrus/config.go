@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -74,11 +75,44 @@ func resolveTrainInterval(getenv func(string) string) (time.Duration, error) {
 	return d.Std(), nil
 }
 
-// resolveNeo4j reads where the data is kept. An empty URI means in memory.
-func resolveNeo4j(getenv func(string) string) neo4j.Config {
-	user := getenv("NEO4J_USER")
-	if user == "" {
-		user = "neo4j"
+// The development database, as the compose file creates it by default.
+const (
+	devNeo4jURI      = "bolt://127.0.0.1:7687"
+	devNeo4jPassword = "walrus-dev-password"
+	memoryURI        = "memory"
+)
+
+type storeConfig struct {
+	neo4j.Config
+	Memory  bool          // NEO4J_URI=memory: keep nothing
+	Default bool          // nothing was set: the development database on this machine
+	Wait    time.Duration // how long to wait for the database to come up
+}
+
+// resolveStore reads where the data is kept. With nothing set it is the development database on this
+// machine. The development password is public, so it is only ever sent to this machine: a database
+// anywhere else needs NEO4J_PASSWORD.
+func resolveStore(getenv func(string) string) (storeConfig, error) {
+	cfg := storeConfig{
+		Config: neo4j.Config{URI: getenv("NEO4J_URI"), User: getenv("NEO4J_USER"), Password: getenv("NEO4J_PASSWORD"), Namespace: getenv("WALRUS_NAMESPACE")},
+		Wait:   2 * time.Minute,
 	}
-	return neo4j.Config{URI: getenv("NEO4J_URI"), User: user, Password: getenv("NEO4J_PASSWORD"), Namespace: getenv("WALRUS_NAMESPACE")}
+	if cfg.URI == memoryURI {
+		cfg.Memory = true
+		return cfg, nil
+	}
+	if cfg.URI == "" {
+		cfg.URI, cfg.Default, cfg.Wait = devNeo4jURI, true, time.Minute
+	}
+	if cfg.User == "" {
+		cfg.User = "neo4j"
+	}
+	if cfg.Password == "" {
+		u, err := url.Parse(cfg.URI)
+		if err != nil || !isLoopback(net.JoinHostPort(u.Hostname(), "0")) {
+			return cfg, fmt.Errorf("NEO4J_PASSWORD is required for %s: the development password is only used for a database on this machine", cfg.URI)
+		}
+		cfg.Password = devNeo4jPassword
+	}
+	return cfg, nil
 }
