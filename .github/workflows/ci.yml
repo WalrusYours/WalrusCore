@@ -10,6 +10,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      neo4j:
+        image: neo4j:5
+        env:
+          NEO4J_AUTH: neo4j/walrus-test-pw
+        ports:
+          - 7687:7687
+    env:
+      WALRUS_TEST_NEO4J_URI: bolt://localhost:7687
+      WALRUS_TEST_NEO4J_PASSWORD: walrus-test-pw
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

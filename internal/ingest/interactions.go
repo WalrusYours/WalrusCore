@@ -104,8 +104,12 @@ func convertInteraction(sch *schema.Schema, r RawInteraction, now time.Time) (do
 		}
 		fields[name] = text
 	}
+	target := spec.Target
+	if target == "" {
+		target, _ = sch.Ranked()
+	}
 	return domain.Interaction{
-		User: domain.UserID(r.User), Type: r.Type, Target: domain.EntityID(r.Target),
+		User: domain.UserID(r.User), Type: r.Type, Target: domain.EntityID(r.Target), TargetType: target,
 		Value: r.Value, TS: ts, Fields: fields,
 	}, nil
 }

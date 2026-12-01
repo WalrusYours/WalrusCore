@@ -18,9 +18,11 @@ type Interaction struct {
 	User   UserID
 	Type   string
 	Target EntityID
-	Value  *float64
-	TS     time.Time
-	Fields map[string]string
+	// TargetType is the entity type of Target, as the schema had it when the event arrived.
+	TargetType string
+	Value      *float64
+	TS         time.Time
+	Fields     map[string]string
 }
 
 type Edge struct {
@@ -47,6 +49,10 @@ type Profile struct {
 
 type ScoredItem struct {
 	Item    EntityID
+	Type    string
 	Score   float64
 	Signals map[string]float64
+	// Reason is the one line shown with the item; Because is what each signal found, by signal.
+	Reason  string
+	Because map[string]string
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/timurcravtov/walrus/internal/domain"
 	"github.com/timurcravtov/walrus/internal/factors"
+	"github.com/timurcravtov/walrus/internal/schema"
 	"github.com/timurcravtov/walrus/internal/store"
 )
 
@@ -352,6 +353,97 @@ func Run(t *testing.T, newStore func() store.Store) {
 		}
 		if _, err := s.SaveModel(ctx, "taste", nil); err == nil {
 			t.Error("a nil model was accepted")
+		}
+	})
+
+	ev := func(user, typ, target string, ts time.Time) domain.Interaction {
+		return domain.Interaction{User: domain.UserID(user), Type: typ, Target: domain.EntityID(target), TS: ts}
+	}
+	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("deleting an entity takes the events its cascade names and no others", func(t *testing.T) {
+		s := newStore()
+		_ = s.UpsertEntities(ctx, []domain.Entity{track("a", 0.5), track("b", 0.5)})
+		_ = s.UpsertInteractions(ctx, []domain.Interaction{
+			ev("u1", "play", "a", at), ev("u2", "save", "a", at), ev("u1", "play", "b", at), ev("u1", "follow", "a", at),
+		})
+		before, _ := s.Version(ctx)
+		n, err := s.DeleteEntity(ctx, "track", "a", store.InteractionFilter{Types: []string{"play", "save"}, Target: "a"})
+		if err != nil || n != 2 {
+			t.Fatalf("deleted %d, %v; want 2", n, err)
+		}
+		if _, err := s.Entity(ctx, "track", "a"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("the entity is still there: %v", err)
+		}
+		left, _ := s.Interactions(ctx)
+		if len(left) != 2 || left[0].Target != "b" || left[1].Type != "follow" {
+			t.Errorf("left = %+v: b's event and the follow of something else called a", left)
+		}
+		if u2, _ := s.UserInteractions(ctx, "u2"); len(u2) != 0 {
+			t.Errorf("u2 = %+v", u2)
+		}
+		if after, _ := s.Version(ctx); after == before {
+			t.Error("a delete must change the version")
+		}
+		if _, err := s.DeleteEntity(ctx, "track", "a"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("deleting it again = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("a user known only from events can be deleted", func(t *testing.T) {
+		s := newStore()
+		_ = s.UpsertInteractions(ctx, []domain.Interaction{ev("u1", "play", "a", at)})
+		if n, err := s.DeleteEntity(ctx, "user", "u1", store.InteractionFilter{User: "u1"}); err != nil || n != 1 {
+			t.Errorf("deleted %d, %v", n, err)
+		}
+	})
+
+	t.Run("interactions are deleted by every field the filter sets", func(t *testing.T) {
+		s := newStore()
+		_ = s.UpsertInteractions(ctx, []domain.Interaction{
+			ev("u1", "like", "a", at), ev("u1", "like", "a", at.Add(time.Hour)), ev("u1", "play", "a", at), ev("u2", "like", "a", at),
+		})
+		if n, err := s.DeleteInteractions(ctx, store.InteractionFilter{User: "u1", Types: []string{"like"}, Target: "a", TS: at}); err != nil || n != 1 {
+			t.Fatalf("one event: %d, %v", n, err)
+		}
+		if n, _ := s.DeleteInteractions(ctx, store.InteractionFilter{User: "u1", Types: []string{"like"}, Target: "a"}); n != 1 {
+			t.Errorf("the rest of the likes: %d", n)
+		}
+		before, _ := s.Version(ctx)
+		if n, err := s.DeleteInteractions(ctx, store.InteractionFilter{User: "nobody"}); n != 0 || err != nil {
+			t.Errorf("no match = %d, %v", n, err)
+		}
+		if after, _ := s.Version(ctx); after != before {
+			t.Error("deleting nothing changed the version")
+		}
+		if _, err := s.DeleteInteractions(ctx, store.InteractionFilter{}); !errors.Is(err, store.ErrEmptyFilter) {
+			t.Errorf("an empty filter = %v, want ErrEmptyFilter", err)
+		}
+		// and a deleted event can be sent again
+		_ = s.UpsertInteractions(ctx, []domain.Interaction{ev("u1", "like", "a", at)})
+		if n, _ := s.CountInteractions(ctx); n["like"] != 2 || n["play"] != 1 {
+			t.Errorf("counts = %v", n)
+		}
+		if mine, _ := s.UserInteractions(ctx, "u1"); len(mine) != 2 {
+			t.Errorf("u1 = %+v", mine)
+		}
+	})
+
+	t.Run("schema versions come back in order and the first instance id is kept", func(t *testing.T) {
+		s := newStore()
+		for v := 1; v <= 3; v++ {
+			if err := s.SaveSchema(ctx, schema.Version{Version: v, YAML: fmt.Sprint("version: ", v), At: at}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := s.Schemas(ctx)
+		if err != nil || len(got) != 3 || got[0].Version != 1 || got[2].YAML != "version: 3" {
+			t.Errorf("schemas = %+v, %v", got, err)
+		}
+		a, _ := s.InstanceID(ctx, "one")
+		b, _ := s.InstanceID(ctx, "two")
+		if a != "one" || b != "one" {
+			t.Errorf("instance ids = %q, %q", a, b)
 		}
 	})
 }

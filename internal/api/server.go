@@ -247,6 +247,8 @@ func (s *Server) putSchema(w http.ResponseWriter, r *http.Request) {
 	}
 	status := http.StatusOK
 	switch {
+	case res.Unsaved:
+		status = http.StatusServiceUnavailable
 	case res.NeedsConfirm:
 		status = http.StatusConflict
 	case !res.OK:

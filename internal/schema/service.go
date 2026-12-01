@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -31,10 +32,19 @@ type Result struct {
 	// Warnings name what the schema asks for that the engine does not do yet. They never block a push.
 	Warnings []Issue `json:"warnings,omitempty"`
 	Message  string  `json:"message"`
+	// Unsaved means the schema is fine but the store would not take it, so nothing changed.
+	Unsaved bool `json:"-"`
+}
+
+// Repository keeps schema versions so they survive a restart.
+type Repository interface {
+	SaveSchema(ctx context.Context, v Version) error
+	Schemas(ctx context.Context) ([]Version, error)
 }
 
 // Service keeps the versions in memory and the active one compiled.
 type Service struct {
+	repo     Repository
 	mu       sync.RWMutex
 	versions []Version
 	cur      atomic.Pointer[Compiled]
@@ -42,6 +52,32 @@ type Service struct {
 }
 
 func NewService() *Service { return &Service{now: time.Now} }
+
+// Open restores the recorded versions from repo, activates the latest, and records every later push
+// there. A stored schema this engine cannot read is an error: serving without it would reject every
+// request, and the operator should know why.
+func Open(ctx context.Context, repo Repository) (*Service, error) {
+	s := NewService()
+	versions, err := repo.Schemas(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.repo, s.versions = repo, versions
+	if len(versions) == 0 {
+		return s, nil
+	}
+	v := versions[len(versions)-1]
+	parsed, err := Parse([]byte(v.YAML))
+	if err != nil {
+		return nil, fmt.Errorf("stored schema version %d: %w", v.Version, err)
+	}
+	c, err := Compile(parsed, v.Version, v.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("stored schema version %d: %w", v.Version, err)
+	}
+	s.cur.Store(c)
+	return s, nil
+}
 
 // Compiled returns the active schema, read when needed (nil before the first push).
 func (s *Service) Compiled() *Compiled { return s.cur.Load() }
@@ -97,7 +133,7 @@ func (s *Service) Load(yamlText []byte, o LoadOptions) Result {
 	if current != nil && diff.Verdict == VerdictBreaking && !o.ConfirmBreaking {
 		return Result{
 			Errors: []Issue{}, Diff: diff, NeedsConfirm: true,
-			Message: "breaking change: stored data must be re-imported and similarity recomputed. Confirm to apply.",
+			Message: "breaking change: stored data must be re-imported and similarity recomputed, or who may see items changes. Confirm to apply.",
 		}
 	}
 
@@ -112,6 +148,13 @@ func (s *Service) Load(yamlText []byte, o LoadOptions) Result {
 	compiled, err := Compile(parsed, v.Version, v.Hash)
 	if err != nil {
 		return Result{Errors: []Issue{{Message: err.Error()}}, Diff: diff, Message: fmt.Sprintf("could not compile the schema: %v", err)}
+	}
+	if s.repo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.repo.SaveSchema(ctx, v); err != nil {
+			return Result{Unsaved: true, Errors: []Issue{{Message: "the schema could not be saved: " + err.Error()}}, Diff: diff, Message: "not applied: the schema could not be saved"}
+		}
 	}
 	s.versions = append(s.versions, v)
 	s.cur.Store(compiled)
