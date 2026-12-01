@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/timurcravtov/walrus/internal/domain"
@@ -223,7 +224,44 @@ func (p *parser) level(next func() (node, error), ops map[string]binary) (node, 
 }
 
 func (p *parser) equality() (node, error) {
-	return p.level(p.comparison, map[string]binary{"==": eq(false), "!=": eq(true)})
+	from := p.p
+	left, err := p.comparison()
+	if err != nil {
+		return nil, err
+	}
+	leftNull := p.isNull(from)
+	for p.isOp("==") || p.isOp("!=") {
+		negate := p.next().text == "!="
+		from := p.p
+		right, err := p.comparison()
+		if err != nil {
+			return nil, err
+		}
+		l, r, fn := left, right, eq(negate)
+		if leftNull || p.isNull(from) { // asks whether a value is there at all
+			fn = func(a, b domain.Value) (domain.Value, error) {
+				return domain.Bool((a.IsNull() && b.IsNull()) != negate), nil
+			}
+		}
+		left = func(env Env) (domain.Value, error) {
+			a, err := l(env)
+			if err != nil {
+				return domain.Null(), err
+			}
+			b, err := r(env)
+			if err != nil {
+				return domain.Null(), err
+			}
+			return fn(a, b)
+		}
+		leftNull = false
+	}
+	return left, nil
+}
+
+// isNull reports whether what was parsed since token `from` is just the word null.
+func (p *parser) isNull(from int) bool {
+	return p.p == from+1 && p.toks[from].kind == tID && p.toks[from].text == "null"
 }
 
 func (p *parser) comparison() (node, error) {
@@ -287,6 +325,8 @@ func (p *parser) primary() (node, error) {
 		case "true", "false":
 			v := domain.Bool(t.text == "true")
 			return func(Env) (domain.Value, error) { return v, nil }, nil
+		case "null":
+			return func(Env) (domain.Value, error) { return domain.Null(), nil }, nil
 		}
 		p.vars[t.text] = struct{}{}
 		name := t.text
@@ -361,27 +401,39 @@ func arity(f function) string {
 
 // ---- operators ----
 
+// logic is && and || over true, false and unknown (null): a side that decides alone decides even when
+// the other is unknown.
 func logic(env Env, l, r node, isOr bool) (domain.Value, error) {
-	a, err := l(env)
-	if err != nil || a.IsNull() {
+	a, known, err := boolean(env, l)
+	if err != nil {
 		return domain.Null(), err
 	}
-	ab, ok := a.AsBool()
-	if !ok {
-		return domain.Null(), fmt.Errorf("&& and || need booleans, got %s", a.Kind())
+	if known && a == isOr {
+		return domain.Bool(a), nil
 	}
-	if isOr == ab {
-		return domain.Bool(ab), nil
-	}
-	b, err := r(env)
-	if err != nil || b.IsNull() {
+	b, bKnown, err := boolean(env, r)
+	if err != nil {
 		return domain.Null(), err
 	}
-	bb, ok := b.AsBool()
-	if !ok {
-		return domain.Null(), fmt.Errorf("&& and || need booleans, got %s", b.Kind())
+	switch {
+	case bKnown && b == isOr:
+		return domain.Bool(b), nil
+	case !known || !bKnown:
+		return domain.Null(), nil
 	}
-	return domain.Bool(bb), nil
+	return domain.Bool(b), nil
+}
+
+func boolean(env Env, n node) (value, known bool, err error) {
+	v, err := n(env)
+	if err != nil || v.IsNull() {
+		return false, false, err
+	}
+	b, ok := v.AsBool()
+	if !ok {
+		return false, false, fmt.Errorf("&& and || need booleans, got %s", v.Kind())
+	}
+	return b, true, nil
 }
 
 func eq(negate bool) binary {
@@ -404,6 +456,11 @@ func cmp(ok func(int) bool) binary {
 		if x, ok1 := a.AsString(); ok1 {
 			if y, ok2 := b.AsString(); ok2 {
 				return domain.Bool(ok(strings.Compare(x, y))), nil
+			}
+		}
+		if x, ok1 := a.AsTime(); ok1 {
+			if y, ok2 := b.AsTime(); ok2 {
+				return domain.Bool(ok(x.Compare(y))), nil
 			}
 		}
 		return domain.Null(), fmt.Errorf("cannot compare %s with %s", a.Kind(), b.Kind())
@@ -444,6 +501,9 @@ func arith(op byte) binary {
 			return domain.Null(), nil
 		}
 		x, y, ok := floats(a, b)
+		if t, isTime := timeArith(op, a, b); isTime {
+			return t, nil
+		}
 		if !ok {
 			return domain.Null(), fmt.Errorf("cannot apply %c to %s and %s", op, a.Kind(), b.Kind())
 		}
@@ -460,6 +520,31 @@ func arith(op byte) binary {
 		}
 		return domain.Num(x / y), nil
 	}
+}
+
+// timeArith is arithmetic with a timestamp: a timestamp plus or minus seconds is a timestamp, and the
+// difference of two is seconds.
+func timeArith(op byte, a, b domain.Value) (domain.Value, bool) {
+	t, aTime := a.AsTime()
+	u, bTime := b.AsTime()
+	x, aNum := a.AsFloat()
+	y, bNum := b.AsFloat()
+	switch {
+	case op == '-' && aTime && bTime:
+		return domain.Num(t.Sub(u).Seconds()), true
+	case op == '-' && aTime && bNum:
+		return domain.Time(t.Add(seconds(-y))), true
+	case op == '+' && aTime && bNum:
+		return domain.Time(t.Add(seconds(y))), true
+	case op == '+' && aNum && bTime:
+		return domain.Time(u.Add(seconds(x))), true
+	}
+	return domain.Null(), false
+}
+
+func seconds(s float64) time.Duration {
+	const limit = float64(math.MaxInt64 / 2)
+	return time.Duration(min(max(s*float64(time.Second), -limit), limit))
 }
 
 // ---- functions ----
@@ -496,9 +581,21 @@ var funcs map[string]function
 
 func init() {
 	funcs = map[string]function{
-		"abs":   num1("abs", math.Abs),
-		"round": num1("round", math.Round),
-		"sqrt":  num1("sqrt", math.Sqrt),
+		"abs":     num1("abs", math.Abs),
+		"round":   num1("round", math.Round),
+		"sqrt":    num1("sqrt", math.Sqrt),
+		"minutes": num1("minutes", func(n float64) float64 { return n * 60 }),
+		"hours":   num1("hours", func(n float64) float64 { return n * 3600 }),
+		"days":    num1("days", func(n float64) float64 { return n * 86400 }),
+		"weeks":   num1("weeks", func(n float64) float64 { return n * 604800 }),
+		"timestamp": {1, 1, false, func(a []domain.Value) (domain.Value, error) {
+			s, _ := a[0].AsString()
+			t, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				return domain.Null(), fmt.Errorf("timestamp() needs an RFC 3339 time, got %q", s)
+			}
+			return domain.Time(t), nil
+		}},
 		"log1p": num1("log1p", math.Log1p),
 		"min": {1, 8, false, func(a []domain.Value) (domain.Value, error) {
 			f, err := nums("min", a)
