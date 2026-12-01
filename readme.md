@@ -73,6 +73,8 @@ only the health endpoints are open. Scoped keys and per-tenant keys are not buil
 | `POST /v1/import` | Load a whole catalogue as JSON Lines, one `{"entity", "id", "attributes"}` per line. Reports the first 100 bad lines by number. |
 | `POST /v1/interactions` | Send up to 1000 events (`{"user", "type", "target", "ts", "fields"}`), checked against the schema's `interactions`. `GET /v1/interactions` counts them by type. |
 | `GET /v1/entities`, `GET /v1/entities/{type}/{id}` | How many entities of each type are stored, and one entity back. |
+| `DELETE /v1/entities/{type}/{id}` | Remove an entity and every event on it; for a `user`, every event by them too. 404 when there is nothing. |
+| `DELETE /v1/interactions?user=&type=&target=&ts=` | Remove the events that match everything given (an unlike). A `user` or a `target` is required. |
 | `POST /v1/recommenders/{recommender}/recommend` | Recommend with a recommender the schema declares. |
 | `GET /v1/recommend/{user}` | Shorthand for a schema with no `recommenders`: the implicit `default` recommender for a user. Takes `?limit=`, `?preset=` and `?knobs.<id>=<number>`. |
 | `POST /v1/recommend/{user}` | The same, with a JSON body (for example `exclude`). |
@@ -123,6 +125,8 @@ Authorization: Bearer <admin key>
 | `knobs` | The end user's Tune values by knob id. Only knobs the recommender offers; others are 400. |
 | `preset` | A named preset from the schema. |
 | `explain` | `true` adds a one-line reason to each item. |
+| `filter` | One condition, in the language of the schema's constraints (`{"attribute": "price", "lte": 50}`, `any`, `all`, `not`...; no `expr`). It only narrows the list. |
+| `cursor` | The `next_cursor` of an earlier answer, for the next page of the same list. Send it with `user` and, if you like, `limit`, `locale` and `explain`, and nothing else. |
 | `scores` | Per-item scores the host supplies for signals of type `provided`. |
 
 ```json
@@ -147,7 +151,10 @@ Authorization: Bearer <admin key>
   variant and the user's knobs, so the host can show exactly what was applied.
 - `experiment` is present when the user is in a running experiment; `holdout: true` when they
   are in the holdout.
-- `rec_id` names this exact list for one minute, which is how it can be explained.
+- `rec_id` names this exact list for 15 minutes, which is how it can be explained.
+- `next_cursor` is present while there is more. Pages are slices of one ranking, so nothing repeats or
+  jumps; what the user may no longer see by then (deleted, hidden, unfriended, expired) is left out. A list
+  can be continued for 15 minutes, up to 1000 items deep, as long as the schema does not change.
 
 ### Explain
 
@@ -175,20 +182,24 @@ contributed says in words what it found, using the actual songs, genres and numb
 | 400 | `seed_mismatch` | The wrong seed field for the recommender. |
 | 400 | `unknown_context_field` | A `context` field the schema doesn't declare. |
 | 401 | `unauthorized` | Missing or wrong key. |
+| 400 | `cursor_mismatch` | The cursor belongs to another recommender or user. |
+| 410 | `cursor_expired` | The list can no longer be continued: ask for the first page again. |
 | 404 | `unknown_recommender` | The schema has no such recommender; a schema that declares its own recommenders has no `default`. |
 | 404 | `unknown_recommendation`, `unknown_item` | The `rec_id` expired, or the item was not in that list. |
 | 409 | `schema_missing` | Nothing has been pushed yet. |
 
-> **Status.** Entities and interactions are stored in memory, so they are lost on restart. Recommend ranks
-> from that store.
+> **Status.** Entities, interactions, schema versions and trained models are kept in Neo4j when `NEO4J_URI` is
+> set (the compose file sets it) and survive a restart; without it they are kept in memory, for trying things
+> out. Reads are answered from a copy in memory, so the data must fit there and one engine owns one database
+> (or one `WALRUS_NAMESPACE` in it).
 >
 > The ranker supports these so far. Anything else a schema asks for is skipped, never fatal, and the schema push
 > lists it under `warnings`.
 >
 > - **Signals:** `item_neighbors`, `co_occurrence`, `attribute_target`, `global_count`, `low_exposure`,
 >   `age_decay`, `context_match`, `provided`, `user_neighbors`, `proximity` (nearer is better, from `geo`
->   points) and `embedding` (a taste learned from who interacted with what; see below).
-> - **Candidate sources:** `item_neighbors`, `co_occurrence`, `user_neighbors` (for user seeds), `factors`
+>   points), `mutual_connections`, `related_activity`, `upcoming` and `embedding` (a taste learned from who interacted with what; see below).
+> - **Candidate sources:** `mutuals`, `related`, `item_neighbors`, `co_occurrence`, `user_neighbors` (for user seeds), `factors`
 >   (the items whose learned vectors fit the user, or sit closest to the seed items), `popular` and
 >   `fresh` (the newest by `lifecycle.created`); with none declared, every item of the type.
 > - **Learned taste (`embedding`):** item vectors are trained from the interactions, in the background,
@@ -201,13 +212,19 @@ contributed says in words what it found, using the actual songs, genres and numb
 >   `within_km` of a place, `interacted`). Operands can read `$user.<attribute>` (the user's own entity),
 >   `$context.<field>` and `$seed.<attribute>` (the seed items' values, for "more from this author"). A
 >   constraint that reads something the request does not have does not apply.
-> - **Rules:** attribute quotas (`max` per `per` positions).
+> - **Who sees what:** `audience`, `relations` and `lifecycle`, before anything else and on every route.
+> - **Taste:** everything a user did counts by its weight and fades with its half-life; a dislike counts
+>   against what is like it. The half-life and weight knobs move `item_neighbors`, `user_neighbors` and
+>   `embedding` alike.
+> - **Several types in one list:** `mix` by shares or by score, and `from` for taste across types.
+> - **Opting out:** `privacy.opt_out` and `cross_type_consent`.
+> - **Rules:** attribute quotas (`max` per `per` positions), with a `when` asked per item.
 > - **Similarity metrics:** `jaccard`, `cosine`, `equals`, `log_ratio` and `closeness`. A knob bound to
 >   `similarity.<type>.<term>.weight` sets that term's weight for the recommenders that offer it, which is how
 >   each audio feature (energy, mood, danceability, acoustic feel, tempo) gets its own slider.
 > - **Not yet:** `trend`, `own_history`, `satiation`, `recurrence`, `formula`, `attribute_match`,
->   `attribute_value`, `sequence`, `mutual_connections`, diversity re-ranking, `mix`, `group`, `reciprocal`
->   (two-sided matching, used by `dating.yml`) and the `place`, `cap` and `pin` rules.
+>   `attribute_value`, `sequence`, diversity re-ranking, `group`, `reciprocal`
+>   (two-sided matching, used by `dating.yml`) and the `place`, `boost`, `bury`, `cap` and `pin` rules, `metrics`, `feedback`, `evaluation` and `retention`.
 >
 > Attributes marked `sensitive` count in scoring and constraints but are never named in a reason.
 >

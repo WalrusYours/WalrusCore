@@ -1,0 +1,159 @@
+# A private social app. What it shows that social.yml does not:
+#   - who may see what: every post has an audience (everyone, friends, friends of friends, a group,
+#     named people, only me), and a block hides both people from each other everywhere;
+#   - friendships: an event starts one, another ends it;
+#   - time: scheduled posts, stories that expire, events this week, the user's own time zone;
+#   - conditions that combine (any, all, not) and say what missing data means.
+version: 1
+
+meta:
+  name: Hearth
+  description: A social app for people who know each other.
+  locales: [en]
+  default_locale: en
+
+entities:
+  user:
+    key: id
+    attributes:
+      name:            { type: string }
+      groups:          { type: set, of: string, optional: true }   # ids of the groups they are in
+      age:             { type: int, optional: true }
+      time_zone:       { type: string, optional: true }            # such as Europe/Chisinau
+      personalization: { type: bool }
+  post:
+    key: id
+    lifecycle:
+      created: created_at
+      starts:  publish_at                    # scheduled: nobody sees it before
+      expires: expires_at                    # a story: nobody sees it after
+      active: { attribute: status, in: [active] }
+    audience:
+      owner: author_id
+      visibility: visible_to
+      levels:
+        public:             everyone
+        friends:            friends
+        friends_of_friends: { relation: friends, hops: 2 }
+        group:              { shares: group_id, with: "$user.groups" }
+        selected:           { list: selected_people }
+        only_me:            owner
+      default: owner                         # a post without a level is nobody else's business
+      except: [blocked]
+    attributes:
+      author_id:       { type: ref, entity: user }
+      visible_to:      { type: categorical, optional: true }
+      group_id:        { type: string, optional: true }
+      selected_people: { type: set, of: string, optional: true }
+      topics:          { type: set, of: string }
+      min_age:         { type: int, optional: true }
+      status:          { type: categorical }
+      created_at:      { type: timestamp }
+      publish_at:      { type: timestamp, optional: true }
+      expires_at:      { type: timestamp, optional: true }
+      happens_at:      { type: timestamp, optional: true }   # for posts that announce an event
+
+interactions:
+  like:     { kind: positive, weight: 1, target: post, half_life: 14d }
+  comment:  { kind: positive, weight: 3, target: post, half_life: 30d }
+  hide:     { kind: negative, weight: -4, target: post, half_life: 90d }
+  befriend: { kind: positive, weight: 0, target: user }        # sent when a friend request is accepted
+  unfriend: { kind: positive, weight: 0, target: user }
+  block:    { kind: positive, weight: 0, target: user }
+  unblock:  { kind: positive, weight: 0, target: user }
+
+relations:
+  friends: { via: befriend, mode: symmetric, ends: [unfriend] }
+  blocked: { via: block, ends: [unblock] }
+
+context:
+  hour: { type: int, derive: hour, tz: "$user.time_zone" }
+
+similarity:
+  post:
+    - { on: topics, metric: jaccard, weight: 1 }
+  user:
+    - { via: interactions, metric: cosine }
+
+signals:
+  content:    { type: item_neighbors, for: [post], default: 0.4 }
+  fresh:      { type: age_decay, for: [post], half_life: 12h, default: 0.5 }
+  by_friends: { type: related_activity, for: [post], relation: friends, of: [like, comment], default: 0.5, explain: "{count} of your friends reacted" }
+  popular:    { type: global_count, for: [post], window: 7d, of: [like, comment], default: 0.2 }
+  soon:       { type: upcoming, for: [post], on: happens_at, half_life: 2d, default: 1 }
+  in_common:  { type: mutual_connections, for: [user], relation: friends, default: 1, explain: "{count} friends in common" }
+
+constraints:
+  - { id: not_hidden, for: [post], exclude: { interacted: [hide] } }
+  - id: old_enough                           # no age on file: assume they are not
+    for: [post]
+    require: { any: [ { not: { expr: "$item.min_age != null" } }, { attribute: min_age, lte: "$user.age" } ] }
+    on_missing: drop
+  - { id: friends_only, for: [post], require: { related: friends, to: author_id } }
+  - { id: this_week,    for: [post], require: { all: [ { attribute: happens_at, gte: "$now" }, { attribute: happens_at, lt: "$now + 7d" } ] } }
+  - { id: not_self,     for: [user], exclude: { in_seed: true } }
+  - { id: not_friends,  for: [user], exclude: { any: [ { related: friends }, { related: blocked }, { related: blocked, direction: from_owner } ] } }
+
+knobs:
+  - id: friends_vs_topics
+    label: "What my friends like  <->  Topics I like"
+    range: [0, 1]
+    default: 0.4
+    scope: [home]
+    maps: { by_friends: "0.8 * (1 - x)", content: "0.8 * x" }
+  - id: memory
+    label: "Lately  <->  Over time"
+    range: [0, 1]
+    default: 0.5
+    scope: [home]
+    maps: { interactions.half_life_scale: "lerp(0.2, 4, x)" }
+
+recommenders:
+  home:
+    label: Home
+    for: [post]
+    seed: user
+    candidates:
+      - { source: related, signal: by_friends, cap: 200 }
+      - { source: item_neighbors, cap: 200 }
+      - { source: fresh, cap: 200 }
+    signals: [content, fresh, by_friends]
+    constraints: [not_hidden, old_enough]
+    knobs: [friends_vs_topics, memory]
+    limit: { default: 20, max: 50 }
+
+  friends:                                   # only posts by friends, newest first
+    label: Friends
+    for: [post]
+    seed: user
+    signals: [fresh]
+    constraints: [friends_only, not_hidden, old_enough]
+
+  events:
+    label: This week
+    for: [post]
+    seed: user
+    signals: [soon]
+    constraints: [this_week, not_hidden, old_enough]
+
+  people_you_may_know:
+    label: People you may know
+    for: [user]
+    seed: user
+    candidates:
+      - { source: mutuals, signal: in_common, cap: 200 }
+    signals: [in_common]
+    constraints: [not_self, not_friends]
+    limit: { default: 10, max: 30 }
+
+  popular:                                   # the non-profiled option
+    label: Popular
+    for: [post]
+    seed: none
+    signals: [popular, fresh]
+    constraints: [not_hidden, old_enough]
+
+privacy:
+  opt_out: { attribute: personalization, equals: false, use: popular }
+
+recommendable: [post, user]

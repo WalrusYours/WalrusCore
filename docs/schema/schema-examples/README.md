@@ -1,6 +1,6 @@
 # Schema examples
 
-This page explains what a schema is made of, lists thirteen complete examples, and follows a
+This page explains what a schema is made of, lists fourteen complete examples, and follows a
 schema from upload to going live. For what a schema is and why WALRUS uses one, see the
 [schema overview](../README.md). For the integration steps around it (running WALRUS,
 sending events, reading recommendations) see
@@ -127,6 +127,9 @@ signals:
 | `trend` | Items whose recent engagement is well above what is ordinary for them: acceleration, not size. Needs `window` and, for `against: own` or `auto`, a longer `baseline`. See below. |
 | `age_decay` | Fresh items. Needs `on: <timestamp attribute>` and a `half_life`. |
 | `low_exposure` | Items few people have seen, for discovery. |
+| `mutual_connections` | For `for: [user]`: people connected to people the user is connected to, by `relation`. |
+| `related_activity` | What people related to the user (`relation`) did: `of` lists the interactions. |
+| `upcoming` | Items whose timestamp `on` is soon, halving every `half_life`; 0 once it is past. |
 | `embedding` | A taste the attributes do not capture, learned from who interacted with what. Needs training (`POST /v1/models/train`). Optional `factors` (default 32), `regularization`, `alpha`, `iterations` and `of`; name one entity with `for` when the schema recommends several. Pair it with `- { source: factors, signal: <id> }` in a recommender's `candidates`. |
 | `attribute_match` | Items whose attribute `on` matches a user value given in `against: "$user.<attribute>"`. |
 | `diversity_rerank` | Spreads results over the values of the attribute `on`, so one author or seller cannot fill the feed. |
@@ -235,6 +238,78 @@ A condition that reads something the request does not have (no seed items found,
 user does not have, a context field that was not sent, a place that was not given) does not apply, so
 missing data never empties a list.
 
+#### Combining conditions, and missing data
+
+A condition can also be `all: [...]`, `any: [...]` or `not: {...}` over other conditions (up to 5 deep),
+or `expr`, an expression over `$item`, `$user`, `$context`, `$now` and `age`:
+
+```yaml
+constraints:
+  - require: { any: [ { attribute: price, lte: "$user.budget" }, { attribute: free, equals: true } ] }
+    on_missing: drop
+  - require: { expr: "age < days(30) || $item.evergreen" }
+```
+
+`on_missing` says what happens when the request lacks something the constraint reads: `keep` (the
+default: the constraint does not apply) or `drop` (the item is left out). Use `drop` for anything that
+protects somebody, such as an age limit. A value the *item* lacks is not missing data: it simply does not
+match. `in` takes one value or a list, and a bound may be computed (`"$user.budget * 1.2"`).
+
+#### Time
+
+`$now`, `$now + 7d` and `$now - 12h` compare with timestamp attributes. In expressions, a timestamp minus a
+timestamp is seconds, and `minutes(n)`, `hours(n)`, `days(n)`, `weeks(n)` and `timestamp("...")` exist. A
+derived context field can be local: `hour: { type: int, derive: hour, tz: "$user.time_zone" }`. Under
+`lifecycle`, `starts` and `expires` name timestamps outside which nobody sees the item, and `active` the
+values that mean it is live. These always apply. Times are exact to about two minutes.
+
+### `relations`
+
+Who is connected to whom, read from interactions between users. Leave it out if your platform has no
+social graph.
+
+```yaml
+relations:
+  friends:   { via: befriend, mode: symmetric, ends: [unfriend] }
+  followers: { via: follow }
+  blocked:   { via: block, ends: [unblock] }
+```
+
+| Word | Meaning |
+|------|---------|
+| `via`, `ends` | Interactions with `target: user` that start and end it. The latest event wins; deleting the event undoes it too. |
+| `mode` | `directed` (default: only the one who did it is connected), `symmetric` (one event connects both), `mutual` (both must have done it). |
+
+Use it in an audience (below), in a condition (`{ related: friends, to: author_id }`, with optional `hops: 2`
+and, for a directed relation, `direction: to_owner | from_owner`), and in the signals `mutual_connections`
+(people known in common) and `related_activity` (what friends did: reasons give a number, never names),
+with the candidate sources `mutuals` and `related`.
+
+### `audience`
+
+Who may see an entity's items. `owner` names the attribute that holds the owner, `visibility` the one that
+picks a level, and `levels` says whom each level admits:
+
+```yaml
+audience:
+  owner: author_id
+  visibility: visible_to
+  levels:
+    public:   everyone
+    friends:  friends                                    # a relation
+    wider:    { relation: friends, hops: 2 }
+    group:    { shares: group_id, with: "$user.groups" } # an attribute both have
+    selected: { list: selected_people }                  # user ids on the item
+    private:  owner
+  default: owner                                         # no level, or an unknown one
+  except: [blocked]                                      # related this way, either direction: never
+```
+
+Without levels, `who:` applies to every item. An audience is not a constraint: no recommender, knob, rule,
+experiment or request can switch it off, a request with no user sees only `everyone`, and what cannot be
+established is denied. Items a viewer may not see are not used as seeds and not named in reasons either.
+Changing or removing one is a breaking change, so it needs confirming.
+
 ### `recommendable`
 
 The entity that is ranked. It can be left out when exactly one entity besides `user` is
@@ -249,7 +324,7 @@ decides who may push.
 
 ## Examples
 
-Thirteen complete `schema.yml` files, one per kind of platform. Copy the closest one, rename the
+Fourteen complete `schema.yml` files, one per kind of platform. Copy the closest one, rename the
 entities and attributes to match your data, and push it. Each file is checked by the
 server's test suite, so they stay valid as the schema language evolves. The first six use
 only the v1 sections; `shop.yml`, `shelf.yml` and the playlist part of `spotify.yml` use the
@@ -268,6 +343,7 @@ schema v2 sections (recommenders, context, rules, metrics, experiments, feedback
 | [`courses.yml`](courses.yml) | Online learning | Excluding completed courses and recently dropped ones |
 | [`movies.yml`](movies.yml) | Film streaming | Star ratings (explicit, centred on 3), the platform's own model blended in (`provided`), boosting originals and burying old titles, "more from this director" (`$seed`), an age limit from a sensitive attribute, a slider that depends on a switch, a taste learned from behaviour (`embedding` with a `factors` candidate source, weighed by the taste slider) |
 | [`social.yml`](social.yml) | Social network | A follow graph: one feed of only the accounts you follow, one of those you do not, "more from this author", who to follow (people recommended to people) |
+| [`friends.yml`](friends.yml) | Private social app | Who may see what (`audience`: everyone, friends, friends of friends, a group, named people), `relations` with blocks, what friends liked, people you may know, scheduled and expiring posts, events this week, conditions that combine |
 | [`local.yml`](local.yml) | Places near you | `geo` points, nearer is better (`proximity`), a radius that is a hard filter (`within_km`), a saved home place, "other branches of this chain", a budget in the request |
 | [`dating.yml`](dating.yml) | Dating | Two-sided matching (`reciprocal`, planned in the engine), mutual preferences as filters (gender, an inclusive age range, distance), sensitive attributes that are never explained, "they already liked you" as host-supplied scores, a once-a-day cap |
 
